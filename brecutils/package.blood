@@ -3,7 +3,6 @@ Package {
     name: "brecutils"
     version: "0.1.0"
     entry: "brecutils.main"
-    toolchain: "0.0.26"
     deps: [
         Dep { name: "regex", source: .Blood, caps: [] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }

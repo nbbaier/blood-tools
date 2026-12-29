@@ -1,0 +1,5 @@
+/// Small programs ported to Blood, one folder each.
+Workspace {
+    members: ["*"]
+    toolchain: "0.0.26"
+}
