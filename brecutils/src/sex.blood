@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Selection expressions: what `-e` takes, and what fills the slots of recfmt.
 namespace recutils
 
@@ -48,9 +50,11 @@ priv struct Node {
 }
 
 /// Not a selection expression.
+@derive(Copy)
 pub struct BadSex {}
 
 /// The expression has no value for this record: text where a number should be, a division by zero.
+@derive(Copy)
 priv struct NoValue {}
 
 pub struct Sex {
@@ -74,7 +78,7 @@ priv struct Pattern {
 
 // Reading.
 
-@derive(Eq)
+@derive(Copy, Eq)
 priv enum SexTok {
     /// A literal or a name, already a node.
     Leaf(u64)

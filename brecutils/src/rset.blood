@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Work on whole record sets: sorting, grouping, `%auto` fields and renames.
 namespace recutils
 
@@ -45,7 +47,8 @@ priv fn is_mixed(keys: Vec<SortKey>, field: u64) -> bool {
     bytes && typed
 }
 
-priv fn sort_order(keys: Vec<SortKey>, by: u64) -> Vec<u64> {
+/// `notes` holds how many comments come before each record.
+priv fn sort_order(keys: Vec<SortKey>, notes: Vec<u64>, by: u64) -> Vec<u64> {
     let order: Vec<u64> = [i for i in 0..keys.len()]
     let mixed = false
     for f in 0..by { if is_mixed(keys, f) { mixed = true } }
@@ -54,16 +57,16 @@ priv fn sort_order(keys: Vec<SortKey>, by: u64) -> Vec<u64> {
         return order
     }
     // The original adds records one by one with a binary search. Doing the same gives the same
-    // answer where there is no right one.
+    // answer where there is no right one. Comments sit in front, and have a part in where it looks.
     let out: Vec<u64> = []
     for i in 0..keys.len() {
         let low: u64 = 0
-        let high = out.len()
+        let high = notes[i] + out.len()
         while low < high {
             let mid = (low + high) / 2
-            if keys[out[mid]].compare(keys[i]) == .Greater { high = mid } else { low = mid + 1 }
+            if mid < notes[i] { low = mid + 1 } else if keys[out[mid - notes[i]]].compare(keys[i]) == .Greater { high = mid } else { low = mid + 1 }
         }
-        try { out.insert(low, i)? } catch { NotFound {} => () }
+        try { out.insert(low - notes[i], i)? } catch { NotFound {} => () }
     }
     out
 }
@@ -76,15 +79,17 @@ pub fn Rset.sort(mut s: Rset, by: Option<Vec<FexElem>>) needs { Dates } {
     let old = std.mem.replace(mut s.items, [])
     let records: Vec<Option<Item>> = []
     let keys: Vec<SortKey> = []
+    let notes: Vec<u64> = []
     for it in move old {
         if it.is_record {
+            notes.push(s.items.len())
             keys.push(SortKey.of(it.record, fields, kinds))
             records.push(.Some(it))
         } else {
             s.items.push(it)
         }
     }
-    for i in sort_order(keys, fields.len()) { if std.mem.replace(mut records[i], .None) is .Some(it) { s.items.push(it) } }
+    for i in sort_order(keys, notes, fields.len()) { if std.mem.replace(mut records[i], .None) is .Some(it) { s.items.push(it) } }
     // A list given for one sort stays in force for the next, unless the descriptor has its own.
     let own = if s.descriptor is .Some(d) { d.has("%sort") } else { false }
     if by is .Some(_) && !own { s.props.order_by = fields }

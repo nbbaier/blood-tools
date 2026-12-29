@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// One program for all the tools: it is the tool whose name it is called by.
 namespace recutils
 

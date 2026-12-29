@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Encrypted field values: AES-128 in CBC mode, in the layout that recutils gives them.
 ///
 /// The key is the password repeated to 16 bytes and the check is a CRC. That keeps files readable by

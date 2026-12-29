@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// The integrity check: whether records keep to what their descriptor says.
 namespace recutils
 
@@ -278,9 +280,13 @@ priv fn check_descriptor(s: Rset, d: Record, mut rep: Report) {
 priv fn merge_external(mut s: Rset, d: Record, mut rep: Report) needs { std.sys.Fs } {
     let .Some(i) = d.index_of("%rec", 0) else { return }
     let value = d.elems[i].value.clone()
-    if !is_rec_value(value) || has_url(value) { return }
-    let .Some(path) = external_file(value) else { return }
+    if !is_rec_value(value) { return }
     let at = d.elems[i].place(d)
+    if has_url(value) {
+        rep.add(at, "this version can't fetch descriptors from a URL (--no-external does without)", "", "")
+        return
+    }
+    let .Some(path) = external_file(value) else { return }
     let .Some(text) = (try std.sys.Fs.read_os(std.path.OsPath.from_bytes(path))).ok() else {
         rep.add(at, "could not read external descriptor from file ", path, ".")
         return

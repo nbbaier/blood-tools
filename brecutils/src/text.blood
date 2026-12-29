@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Small readers over bytes: C's number parsing, and the few fixed patterns rec files use.
 namespace recutils
 
@@ -49,13 +51,6 @@ pub fn is_field_name(s: [u8]) -> bool { if name_end(s, 0) is .Some(e) { e == s.l
 pub fn field_name_arg(s: [u8]) -> Option<str> {
     let end = if s.len() > 0 && s[s.len() - 1] == ':' { s.len() - 1 } else { s.len() }
     if is_field_name(s[0..end]) { .Some(ascii(s[0..end])) } else { .None }
-}
-
-/// Turns characters that a field name can't have into `_`.
-pub fn normalise_name(s: [u8]) -> Option<str> {
-    let out: Vec<u8> = []
-    for c in s { out.push(if is_word(c) || c == '-' || c == '%' { c } else { '_' }) }
-    if is_field_name(out.view_of()) { .Some(ascii(out.view_of())) } else { .None }
 }
 
 /// End of `-?(0x[0-9a-fA-F]+|[0-9]+)` at `from`, if it matches there.

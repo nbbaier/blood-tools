@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 namespace recutils
 
 test "numbers read the way C reads them" {
@@ -36,5 +38,4 @@ test "names" {
     assert field_name_arg("Foo") == .Some("Foo")
     assert field_name_arg("1Foo") == .None
     assert field_name_arg("") == .None
-    assert normalise_name("Full name") == .Some("Full_name")
 }

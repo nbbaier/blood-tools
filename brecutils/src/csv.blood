@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
+// Follows libcsv, Copyright (C) Robert Gamble and (C) 2010-2022 Jose E. Marchesi.
 /// Comma-separated values, read and written like libcsv does it.
 namespace recutils
 
-/// A quote where strict CSV has none.
+/// A quote where strict CSV has none, or one that is never closed.
+@derive(Copy)
 pub struct BadCsv {}
 
 @derive(Copy, Eq)
@@ -21,11 +25,7 @@ pub fn parse_csv(text: [u8], strict: bool) -> Vec<Vec<Vec<u8>>> fails { BadCsv }
     for i in 0..text.len() + 1 {
         let c = if i < text.len() { text[i] } else { '\n' }
         let is_end = c == '\n' || c == '\r'
-        if i == text.len() && state == .InCell && quoted {
-            if strict { fail BadCsv {} }
-            quoted = false
-            blanks = 0
-        }
+        if i == text.len() && state == .InCell && quoted { fail BadCsv {} }
         let done = false
         match state {
             .RowStart | .CellStart => {

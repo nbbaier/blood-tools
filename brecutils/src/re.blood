@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// POSIX extended regular expressions, as glibc reads them. The pattern is rewritten in the syntax
 /// of the `regex` package, which does the matching.
 namespace recutils
 
 /// The pattern is not a regular expression.
+@derive(Copy)
 pub struct BadRegex {}
 
 pub struct Re {
@@ -88,7 +91,6 @@ priv fn Rewrite.bracket(mut w: Rewrite, p: str, at: u64) -> u64 fails { BadRegex
         i += 1
     }
     let first = true
-    let low: Option<u32> = .None
     loop {
         if i >= p.len() { fail BadRegex {} }
         let c = p.byte(i)
@@ -105,7 +107,6 @@ priv fn Rewrite.bracket(mut w: Rewrite, p: str, at: u64) -> u64 fails { BadRegex
                 let known = ["alpha", "digit", "alnum", "upper", "lower", "space", "blank", "punct", "print", "graph", "cntrl", "xdigit"]
                 if !known.any({ k => k == inner }) { fail BadRegex {} }
                 set.push("[:$inner:]")
-                low = .None
                 continue
             }
             if inner.char_count() != 1 { fail BadRegex {} }
@@ -128,7 +129,6 @@ priv fn Rewrite.bracket(mut w: Rewrite, p: str, at: u64) -> u64 fails { BadRegex
             set.push("-")
             push_literal(mut set, hi)
         } else { push_literal(mut set, ch) }
-        low = .None
     }
     set.push("]")
     w.atom_text(set)

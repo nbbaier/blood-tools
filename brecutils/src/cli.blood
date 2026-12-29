@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// What the tools share: options, messages, reading and writing files.
 namespace recutils
 
 /// Ends the program. What there was to say has been said.
+@derive(Copy)
 pub struct Stop { code: u8 }
 
 /// An option that a tool takes.
@@ -42,13 +45,13 @@ pub fn flags_of(own: Vec<(str, str, bool)>, selection: bool) -> Vec<Flag> {
 }
 
 /// A long option by its name or an unmistakable start of it, or what is wrong with it.
-priv fn find_long(flags: Vec<Flag>, name: str) -> (Option<u64>, str) {
+priv fn find_long(flags: Vec<Flag>, name: str, whole: str) -> (Option<u64>, str) {
     if flags.find_index({ f => f.long == name }) is .Some(i) { return (.Some(i), "") }
     let hits: Vec<u64> = []
     for i in 0..flags.len() { if flags[i].long.starts_with(name) { hits.push(i) } }
     if hits.len() == 1 { return (.Some(hits[0]), "") }
-    if hits.len() == 0 { return (.None, "unrecognized option '--$name'") }
-    let text = "option '--$name' is ambiguous; possibilities:"
+    if hits.len() == 0 { return (.None, "unrecognized option '$whole'") }
+    let text = "option '$whole' is ambiguous; possibilities:"
     for i in hits { text.push(" '--${flags[i].long}'") }
     (.None, text)
 }
@@ -75,7 +78,7 @@ pub fn read_args(tool: str, argv: Vec<Vec<u8>>, flags: Vec<Flag>) -> Args {
             }
             let eq = std.bytes.find_byte(arg, 2, arg.len(), '=')
             let name = ascii(arg[2..eq])
-            let (found, problem) = find_long(flags, name)
+            let (found, problem) = find_long(flags, name, std.text.from_utf8_lossy(arg))
             let .Some(f) = found else {
                 out.options.push(Given { flag: "", problem })
                 break
@@ -270,6 +273,7 @@ pub fn read_source(path: Option<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs, std.sys
 }
 
 /// Why a file gave no database.
+@derive(Copy)
 pub enum LoadError {
     /// It can't be read. Nothing has been said about it yet.
     Unreadable
@@ -316,6 +320,13 @@ pub fn load_all(args: Args) -> Db needs { std.sys.Fs, std.sys.Stdio } fails { St
     db
 }
 
+priv fn overwrite(path: Vec<u8>, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(path), .Truncate)?
+    let done = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
 /// Writes the database back to its file, or to standard output.
 pub fn save(tool: str, db: Db, path: Option<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let out: Vec<u8> = []
@@ -323,9 +334,9 @@ pub fn save(tool: str, db: Db, path: Option<Vec<u8>>) needs { std.sys.Fs, std.sy
     let .Some(p) = path else { return print(out)? }
     // Written in place, as the original does: links, owner and mode stay as they are.
     let old = std.sys.Fs.read_os(std.path.OsPath.from_bytes(p)) ?? []
-    try { std.sys.Fs.write_os(std.path.OsPath.from_bytes(p), out)? } catch {
+    try { overwrite(p, out)? } catch {
         std.sys.IoError { kind, .. } => {
-            let _ = (try std.sys.Fs.write_os(std.path.OsPath.from_bytes(p), old)).ok()
+            let _ = (try overwrite(p, old)).ok()
             fail fatal(tool, "cannot write file ${display(path)}: $kind")
         }
     }

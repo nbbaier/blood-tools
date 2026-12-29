@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Field expressions: the lists of fields that options such as `-p` take.
 namespace recutils
 
@@ -26,6 +28,7 @@ pub enum FexKind {
 }
 
 /// Bad field expression.
+@derive(Copy)
 pub struct BadFex {}
 
 /// Reads `Name` or `Name.Sub` at `from`.

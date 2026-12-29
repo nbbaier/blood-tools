@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Finding records in a database, and adding, removing and changing them.
 namespace recutils
 
@@ -78,13 +80,16 @@ priv fn Db.find_or_only(db: Db, name: Option<str>) -> Option<u64> {
     if name is .None && db.sets.len() == 1 { .Some(0) } else { .None }
 }
 
+/// A join with a record set that has no `%key`.
+pub struct NoKey { target: str }
+
 /// Joins each record of `left` with the records of `right` whose key its `field` names.
-priv fn join(left: Rset, right: Rset, left_name: str, field: str) -> Rset {
+priv fn join(left: Rset, right: Rset, left_name: str, field: str) -> Rset fails { NoKey } {
     let out = Rset {}
     let d = Record {}
     d.elems.push(Elem.field("%rec", "${left_name}_$field"))
     out.set_descriptor(.Some(d))
-    let .Some(key) = right.props.key() else { return out }
+    let .Some(key) = right.props.key() else { fail NoKey { target: right.type_name() ?? "" } }
     // Where a record has several key fields, the original looks up the second foreign key among the
     // second ones, and so on. It stops at the first record that has no such field.
     let rounds: Vec<Map<Vec<u8>, Vec<u64>>> = []
@@ -123,6 +128,7 @@ priv fn join(left: Rset, right: Rset, left_name: str, field: str) -> Rset {
     out
 }
 
+@derive(Copy)
 priv enum Tally { Count, Avg, Sum, Min, Max }
 
 priv const TALLIES: [(str, Tally); 5] = [("count", Tally.Count), ("avg", Tally.Avg), ("sum", Tally.Sum), ("min", Tally.Min), ("max", Tally.Max)]
@@ -222,7 +228,7 @@ pub struct Query {
 }
 
 /// Answers a query with a new record set. The record set in `db` may come out sorted or grouped.
-pub fn Db.query(mut db: Db, q: Query) -> Rset needs { Dates, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+pub fn Db.query(mut db: Db, q: Query) -> Rset needs { Dates, std.sys.Stdio, std.sys.Random } fails { NoKey, std.os.Errno } {
     let out = Rset {}
     let .Some(at) = db.find_or_only(q.type_name) else { return out }
     let set = std.mem.replace(mut db.sets[at], Rset {})
@@ -231,9 +237,9 @@ pub fn Db.query(mut db: Db, q: Query) -> Rset needs { Dates, std.sys.Stdio, std.
         if set.props.type_of(field) is .Some(t) && t.kind is .Rec { target = t.target.clone() }
         if target == name {
             let other = set.clone()
-            set = join(set, other, name, field)
+            set = join(set, other, name, field)?
         } else if target.len() > 0 && db.find(.Some(target)) is .Some(other) {
-            set = join(set, db.sets[other], name, field)
+            set = join(set, db.sets[other], name, field)?
         }
     }
     if q.descriptor { out.set_descriptor(set.descriptor.clone()) }

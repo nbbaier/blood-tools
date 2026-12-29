@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace recutils
+
+priv const BOOKS: str = "# two\n# lines\n\n%rec: Book\n%key: Id\n%type: Year int\n%sort: Year\n\nId: 1\nYear: 1984\n\nId: 2\nYear: 65\n"
+
+priv fn args(list: Vec<str>) -> Vec<Vec<u8>> { [std.bytes.of_str(a) for a in list] }
+
+/// Exit status, output and messages of a tool that reads `input`.
+priv fn run_on(input: str, tool: str, list: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Random, std.sys.Tty } {
+    provide { std.sys.Stdio.Capture, Dates.Fixed } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let code = run_tool(tool, args(list))
+        (code, std.sys.Stdio.Capture.stdout_text() ?? "?", std.sys.Stdio.Capture.stderr_text() ?? "?")
+    }
+}
+
+test "recsel selects and sorts by type" {
+    provide { std.sys.Host } {
+        assert run_on(BOOKS, "recsel", ["-e", "Year < 1000", "-P", "Id"]) == (0, "2\n", "")
+        assert run_on(BOOKS, "recsel", ["-P", "Id", "-C"]) == (0, "2\n1\n", "")
+    }
+}
+
+test "an edit keeps the lines of a comment apart" {
+    provide { std.sys.Host } {
+        let (code, out, _) = run_on(BOOKS, "recset", ["-t", "Book", "-n", "0", "-f", "Year", "-s", "7"])
+        assert code == 0
+        assert out == "# two\n# lines\n\n%rec: Book\n%key: Id\n%type: Year int\n%sort: Year\n\nId: 1\nYear: 7\n\nId: 2\nYear: 65\n"
+    }
+}
+
+test "recins refuses a text that it can't parse, and a record that breaks the rules" {
+    provide { std.sys.Host } {
+        assert run_on("A: 1\n\nnonsense\n", "recins", ["-f", "A", "-v", "2"]) == (1, "", "stdin: 4: error: expected a record\n")
+        let (code, out, err) = run_on(BOOKS, "recins", ["-t", "Book", "-f", "Id", "-v", "2", "--verbose"])
+        assert code == 1 && out == ""
+        assert err == "stdin:12: error: duplicated key value in field 'Id' in record\ncmdli:0: error: duplicated key value in field 'Id' in record\nrecins: error: use --force to skip the integrity check.\n"
+    }
+}
+
+test "csv2rec keeps a last line without a newline, and stops at an open quote" {
+    provide { std.sys.Host } {
+        assert run_on("A,B\n1,\"x \"\"y\"\"\"", "csv2rec", []) == (0, "A: 1\nB: x \"y\"\n", "")
+        assert run_on("A\n\"x\n", "csv2rec", []).0 == 1
+    }
+}
+
+test "a descriptor from a URL is an error, not a silence" {
+    provide { std.sys.Host } {
+        assert run_on("%rec: T http://example.org/t\n\nA: 1\n", "recfix", []).0 == 1
+        assert run_on("%rec: T http://example.org/t\n\nA: 1\n", "recfix", ["--no-external"]).0 == 0
+    }
+}

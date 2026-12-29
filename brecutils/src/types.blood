@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Field types: what `%type` and `%typedef` declare.
 namespace recutils
 
@@ -32,6 +34,7 @@ pub struct Type {
 }
 
 /// Not a type.
+@derive(Copy)
 pub struct BadType {}
 
 priv const KINDS: [(str, Kind); 13] = [
