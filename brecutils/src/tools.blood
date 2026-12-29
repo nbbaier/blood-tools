@@ -1,0 +1,498 @@
+/// The tools themselves. Each reads its options in order, so that of two mistakes the first one
+/// is reported.
+namespace recutils
+
+priv fn run_recsel(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Tty } fails { Stop } {
+    let tool = "recsel"
+    let args = read_args(tool, argv, flags_of([
+        ("print", "p", true), ("print-values", "P", true), ("print-row", "R", true), ("collapse", "C", false),
+        ("count", "c", false), ("include-descriptors", "d", false), ("print-sexps", "", false), ("sort", "S", true),
+        ("password", "s", true), ("uniq", "U", false), ("group-by", "G", true), ("join", "j", true),
+    ], true))
+    let pick = Picker {}
+    let q = Query {}
+    let style = Style { skip_comments: true }
+    let count = false
+    for o in args.options {
+        common_option(tool, o)?
+        if pick.option(tool, o)? { continue }
+        match o.flag {
+            "include-descriptors" => q.descriptor = true,
+            "print-sexps" => style.mode = .Sexp,
+            "uniq" => q.uniq = true,
+            "collapse" => style.collapse = true,
+            "password" => {
+                if q.password is .Some(_) { fail fatal(tool, "more than one password was specified") }
+                q.password = .Some(o.value.clone())
+            }
+            "sort" => {
+                if q.sort_by is .Some(_) { fail fatal(tool, "only one field list can be specified as a sorting criteria.") }
+                q.sort_by = .Some(sort_list(tool, o.value, "invalid field names in -S.")?)
+            }
+            "group-by" => {
+                if q.group_by is .Some(_) { fail fatal(tool, "only one field list can be specified as a grouping criteria.") }
+                q.group_by = .Some(sort_list(tool, o.value, "invalid field names in -G.")?)
+            }
+            "join" => {
+                if q.join is .Some(_) { fail fatal(tool, "only one field can be specified as join criteria.") }
+                q.join = .Some(field_name_arg(o.value) ?? (fail fatal(tool, "please specify a correct field name to -j|--join.")))
+            }
+            "count" => {
+                if q.fex is .Some(_) { fail fatal(tool, "cannot specify -c and also -p.") }
+                count = true
+            }
+            _ => {
+                if count { fail fatal(tool, "cannot specify -[pPR] and also -c.") }
+                let letter = "p"
+                if o.flag == "print-values" {
+                    style.mode = .Values
+                    letter = "P"
+                }
+                if o.flag == "print-row" {
+                    style.mode = .Row
+                    letter = "R"
+                }
+                if !is_subscript_fex(o.value) { fail fatal(tool, "invalid list of fields in -$letter") }
+                let fex = parse_fex(o.value, .Subscripts) ?? (fail fatal(tool, "internal error creating the field expression."))
+                for f in fex { if f.func.len() > 0 && !is_aggregate(f.func) { fail fatal(tool, "invalid aggregate function '${f.func}'") } }
+                q.fex = .Some(fex)
+            }
+        }
+    }
+    if pick.type_name is .None && q.join is .Some(_) { fail fatal(tool, "joins can only be used when a named record set is selected.") }
+    let db = load_all(args)?
+    if q.password is .None && std.sys.Stdio.is_tty(0) {
+        let at = db.find(pick.type_name)
+        if pick.type_name is .None { at = if db.sets.len() == 1 { .Some(0) } else { .None } }
+        if at is .Some(i) { if db.sets[i].props.confidential().len() > 0 { q.password = ask_password(tool, false)? } }
+    }
+    if q.password is .Some(p) { if p.len() == 0 { q.password = .None } }
+    if pick.type_name is .None && db.sets.len() > 1 { fail fatal(tool, "several record types found.  Please use -t to specify one.") }
+    q.type_name = pick.type_name
+    q.sel = pick.sel
+    let set = db.query(q) ?? (fail no_random(tool))
+    if count { return print("${set.num_records()}\n")? }
+    let out: Vec<u8> = []
+    write_rset(mut out, set, style)
+    print(out)?
+}
+
+priv fn no_random(tool: str) -> Stop needs { std.sys.Stdio } { fatal(tool, "no random numbers to be had from the system") }
+
+priv const EDIT_FLAGS: [(str, str, bool); 3] = [("force", "", false), ("verbose", "", false), ("no-external", "", false)]
+
+/// `--force`, `--verbose` and `--no-external`, for the tools that change files.
+priv struct Care {
+    force: bool = false
+    verbose: bool = false
+    external: bool = true
+}
+
+priv fn Care.option(mut c: Care, o: Given) -> bool {
+    match o.flag {
+        "force" => c.force = true,
+        "verbose" => c.verbose = true,
+        "no-external" => c.external = false,
+        _ => return false,
+    }
+    true
+}
+
+/// Checks what an edit has made of the database, and writes it.
+priv fn finish_edit(tool: str, mut db: Db, care: Care, path: Option<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if !care.force { check_or_stop(tool, mut db, care.verbose, care.external)? }
+    check_writable(tool, path)?
+    save(tool, db, path)?
+}
+
+priv fn edit_flags(more: Vec<(str, str, bool)>) -> Vec<Flag> {
+    let own = more.clone()
+    for (long, short, takes_value) in EDIT_FLAGS { own.push((long.clone(), short.clone(), takes_value)) }
+    flags_of(own, true)
+}
+
+priv fn run_recins(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Tty } fails { Stop } {
+    let tool = "recins"
+    let args = read_args(tool, argv, edit_flags([
+        ("name", "f", true), ("field", "", true), ("value", "v", true), ("record", "r", true), ("no-auto", "", false), ("password", "s", true),
+    ]))
+    let pick = Picker {}
+    let care = Care {}
+    let auto = true
+    let password: Option<Vec<u8>> = .None
+    let record = Record {}
+    let started = false
+    let field: Option<str> = .None
+    for o in args.options {
+        common_option(tool, o)?
+        if pick.option(tool, o)? || care.option(o) { continue }
+        match o.flag {
+            "name" | "field" => {
+                if field is .Some(_) { fail fatal(tool, "a -f should be followed by a -v") }
+                field = .Some(field_name_arg(o.value) ?? (fail fatal(tool, "invalid field name ${std.text.from_utf8_lossy(o.value)}.")))
+                if !started { record = Record { source: "cmdli", line: 0, other_source: "dummy" } }
+                started = true
+            }
+            "value" => {
+                let .Some(name) = field else { fail fatal(tool, "a -v should be preceded by a -f") }
+                record.elems.push(Elem.field(name, o.value))
+                field = .None
+            }
+            "no-auto" => auto = false,
+            "password" => {
+                if password is .Some(_) { fail fatal(tool, "more than one password was specified") }
+                password = .Some(o.value.clone())
+            }
+            _ => {
+                let .Some(given) = parse_record(o.value) else { fail fatal(tool, "error while parsing the record provided by -r") }
+                if started {
+                    for e in given.elems {
+                        if !e.is_field() { continue }
+                        let copy = e.clone()
+                        copy.mark = record.source == "cmdli"
+                        record.elems.push(copy)
+                    }
+                } else {
+                    record = given
+                    started = true
+                }
+                // As in the original, this makes up for a missing -v.
+                field = .None
+            }
+        }
+    }
+    if field is .Some(name) { fail fatal(tool, "please provide a value for the field $name") }
+    let path = single_file(args)?
+    let db = try { load(path)? } catch {
+        // The original goes on with an empty database here, and so loses the file.
+        LoadError.Malformed => fail Stop { code: 1 },
+        LoadError.Unreadable => Db {},
+    }
+    if pick.type_name is .Some(_) && password is .None && std.sys.Stdio.is_tty(0) {
+        if db.find(pick.type_name) is .Some(i) { if db.sets[i].props.confidential().len() > 0 { password = ask_password(tool, true)? } }
+    }
+    if password is .Some(p) { if p.len() == 0 { password = .None } }
+    db.insert(pick.type_name, pick.sel, move record, password, auto) ?? (fail no_random(tool))
+    finish_edit(tool, mut db, care, path)?
+}
+
+priv fn run_recdel(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Stop } {
+    let tool = "recdel"
+    let args = read_args(tool, argv, edit_flags([("comment", "c", false)]))
+    let pick = Picker {}
+    let care = Care {}
+    let comment = false
+    for o in args.options {
+        common_option(tool, o)?
+        if pick.option(tool, o)? || care.option(o) { continue }
+        comment = true
+    }
+    if pick.sel.is_all() && !care.force {
+        complain(tool, "ignoring a request to delete all records of type ${pick.type_name ?? "unknown"}.")
+        fail fatal(tool, "use --force if you really want to proceed, or use either -n or -e.")
+    }
+    // Here -i counts for an expression that comes before it, too.
+    if pick.expression is .Some(text) { pick.sel.sex = (try Sex.compile(text, pick.sel.ignore_case)).ok() }
+    let path = single_file(args)?
+    let db = load_or_stop(tool, path)?
+    if db.find(pick.type_name) is .None { fail fatal(tool, "no records of type ${pick.type_name ?? "<default>"} found.") }
+    db.delete(pick.type_name, pick.sel, comment) ?? (fail no_random(tool))
+    finish_edit(tool, mut db, care, path)?
+}
+
+priv fn run_recset(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Stop } {
+    let tool = "recset"
+    let args = read_args(tool, argv, edit_flags([
+        ("fields", "f", true), ("add", "a", true), ("rename", "r", true), ("delete", "d", false), ("comment", "c", false),
+        ("set", "s", true), ("set-add", "S", true),
+    ]))
+    let pick = Picker {}
+    let care = Care {}
+    let fex: Option<Vec<FexElem>> = .None
+    let change: Option<Change> = .None
+    for o in args.options {
+        common_option(tool, o)?
+        if pick.option(tool, o)? || care.option(o) { continue }
+        if o.flag == "fields" {
+            if !is_subscript_fex(o.value) { fail fatal(tool, "invalid field expression in -f.") }
+            let list = parse_fex(o.value, .Subscripts) ?? (fail fatal(tool, "creating the field expression."))
+            sort_fex(mut list)
+            fex = .Some(list)
+            continue
+        }
+        let .Some(fields) = fex else { fail fatal(tool, "please specify some field with -f.") }
+        if change is .Some(_) { fail fatal(tool, "please specify just one action.") }
+        change = .Some(match o.flag {
+            "add" => Change.Add(o.value.clone()),
+            "set" => Change.Set(o.value.clone()),
+            "set-add" => Change.SetAdd(o.value.clone()),
+            "delete" => Change.Delete,
+            "comment" => Change.Comment,
+            _ => {
+                if fields.len() != 1 { fail fatal(tool, "the rename operation requires just one field with an optional subscript.") }
+                Change.Rename(field_name_arg(o.value) ?? (fail fatal(tool, "invalid field name ${std.text.from_utf8_lossy(o.value)}.")))
+            }
+        })
+    }
+    let path = single_file(args)?
+    let db = load_or_stop(tool, path)?
+    if change is .Some(what) && fex is .Some(fields) { db.change(pick.type_name, pick.sel, fields, what) ?? (fail no_random(tool)) }
+    finish_edit(tool, mut db, care, path)?
+}
+
+priv fn print_info(db: Db, only: Option<str>, descriptors: bool, names: bool, style: Style) needs { std.sys.Stdio } fails { Stop } {
+    let out: Vec<u8> = []
+    for i in 0..db.sets.len() {
+        let name = db.sets[i].type_name()
+        if only is .Some(_) && db.sets[i].descriptor is .Some(_) && name != only { continue }
+        if descriptors {
+            if db.sets[i].descriptor is .Some(d) {
+                write_record(mut out, d, style)
+                out.push('\n')
+            } else if style.mode == .Normal {
+                out.push_str("unknown\n")
+            }
+            if i + 1 < db.sets.len() { out.push('\n') }
+            continue
+        }
+        let n = db.sets[i].num_records()
+        if name is .Some(t) { out.push_str(if names { "$t\n" } else { "$n $t\n" }) } else if !names { out.push_str("$n\n") }
+    }
+    print(out)?
+}
+
+priv fn run_recinf(argv: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let tool = "recinf"
+    let args = read_args(tool, argv, flags_of([("descriptor", "d", false), ("names-only", "n", false), ("type", "t", true), ("print-sexps", "S", false)], false))
+    let style = Style {}
+    let descriptors = false
+    let names = false
+    let only: Option<str> = .None
+    for o in args.options {
+        common_option(tool, o)?
+        match o.flag {
+            "descriptor" => descriptors = true,
+            "names-only" => names = true,
+            "print-sexps" => style.mode = .Sexp,
+            _ => only = .Some(std.text.from_utf8_lossy(o.value)),
+        }
+    }
+    if args.files.len() == 0 { print_info(load_or_stop(tool, .None)?, only, descriptors, names, style)? }
+    for path in args.files { print_info(load_or_stop(tool, .Some(path.clone()))?, only, descriptors, names, style)? }
+}
+
+priv fn run_recfix(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Tty } fails { Stop } {
+    let tool = "recfix"
+    let args = read_args(tool, argv, flags_of([
+        ("no-external", "", false), ("force", "", false), ("check", "", false), ("sort", "", false), ("password", "s", true),
+        ("encrypt", "", false), ("decrypt", "", false), ("auto", "", false),
+    ], false))
+    let external = true
+    let what = ""
+    let password: Option<Vec<u8>> = .None
+    for o in args.options {
+        common_option(tool, o)?
+        match o.flag {
+            "no-external" => external = false,
+            // In the original it only matters for a failure that can't happen.
+            "force" => (),
+            "password" => {
+                if what == "" { fail fatal(tool, "--password|-s must be used as an operation argument.") }
+                if what != "encrypt" && what != "decrypt" { fail fatal(tool, "the specified operation does not require a password.") }
+                if password is .Some(_) { fail fatal(tool, "please specify just one password.") }
+                password = .Some(o.value.clone())
+            }
+            _ => {
+                if what != "" { fail fatal(tool, "please specify just one operation.") }
+                what = o.flag.clone()
+            }
+        }
+    }
+    let crypt = what == "encrypt" || what == "decrypt"
+    let key: Vec<u8> = []
+    if crypt {
+        if password is .None && std.sys.Stdio.is_tty(0) { password = ask_password(tool, what == "encrypt")? }
+        key = password ?? []
+        if key.len() == 0 { fail fatal(tool, "please specify a password.") }
+    }
+    let path = single_file(args)?
+    let db = load_or_stop(tool, path)?
+    for n in 0..db.sets.len() {
+        if what == "sort" { db.sets[n].sort(.None) }
+        if what != "auto" && !crypt { continue }
+        for i in 0..db.sets[n].items.len() {
+            if !db.sets[n].items[i].is_record { continue }
+            let r = std.mem.replace(mut db.sets[n].items[i].record, Record {})
+            match what {
+                "auto" => db.sets[n].add_auto_fields(mut r) ?? (fail no_random(tool)),
+                "encrypt" => db.sets[n].encrypt_record(mut r, key) ?? (fail no_random(tool)),
+                _ => db.sets[n].decrypt_record(mut r, key),
+            }
+            db.sets[n].items[i].record = r
+        }
+    }
+    if !crypt {
+        let rep = db.check(external)
+        let _ = (try std.sys.Stdio.write_err_bytes(rep.text)).ok()
+        if rep.errors > 0 { fail Stop { code: 1 } }
+    }
+    if what != "" && what != "check" {
+        check_writable(tool, path)?
+        save(tool, db, path)?
+    }
+}
+
+/// A template: text, and between it the expressions from `{{…}}`.
+priv struct Template {
+    /// One more than there are slots.
+    texts: Vec<Vec<u8>> = []
+    slots: Vec<Sex> = []
+}
+
+priv fn parse_template(s: [u8]) -> Template fails { BadSex } {
+    let t = Template {}
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '{' && byte_at(s, i + 1) == '{' {
+            let end = i + 2
+            while end < s.len() && s[end] != '{' && s[end] != '}' { end += 1 }
+            if byte_at(s, end) == '}' && byte_at(s, end + 1) == '}' {
+                t.slots.push(Sex.compile(s[i + 2..end], false)?)
+                t.texts.push(s[from..i].to_vec())
+                from = end + 2
+                i = from
+                continue
+            }
+        }
+        i += 1
+    }
+    t.texts.push(s[from..].to_vec())
+    t
+}
+
+priv fn run_recfmt(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let tool = "recfmt"
+    let args = read_args(tool, argv, flags_of([("file", "f", true)], false))
+    let text: Option<Vec<u8>> = .None
+    for o in args.options {
+        common_option(tool, o)?
+        text = .Some(std.sys.Fs.read_os(std.path.OsPath.from_bytes(o.value)) ?? (fail fatal(tool, "can't open file ${std.text.from_utf8_lossy(o.value)} for reading.")))
+    }
+    if args.files.len() > 0 && text is .Some(_) { fail fatal(tool, "don't specify a template in the command line and -f at the same time.") }
+    if single_file(args)? is .Some(given) { text = .Some(given) }
+    let db = load_or_stop(tool, .None)?
+    let .Some(source) = text else { return }
+    if !db.sets.any({ s => s.num_records() > 0 }) { return }
+    let template = parse_template(source) ?? (fail fatal(tool, "invalid expression in a template slot."))
+    let work = SexWork {}
+    let out: Vec<u8> = []
+    for set in db.sets {
+        for it in set.items {
+            if !it.is_record { continue }
+            let from = out.len()
+            for i in 0..template.slots.len() {
+                out.push_bytes(template.texts[i])
+                let .Some(value) = template.slots[i].eval_text(it.record, mut work) else {
+                    out.truncate(from)
+                    print(out)?
+                    fail fatal(tool, "error evaluating expression in a template slot.")
+                }
+                out.push_bytes(value)
+            }
+            out.push_bytes(template.texts[template.slots.len()])
+        }
+    }
+    print(out)?
+}
+
+priv fn run_csv2rec(argv: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let tool = "csv2rec"
+    let args = read_args(tool, argv, flags_of([("type", "t", true), ("strict", "s", false), ("omit-empty", "e", false)], false))
+    let name: Option<str> = .None
+    let strict = false
+    let omit_empty = false
+    for o in args.options {
+        common_option(tool, o)?
+        match o.flag {
+            "type" => name = .Some(std.text.from_utf8_lossy(o.value)),
+            "strict" => strict = true,
+            _ => omit_empty = true,
+        }
+    }
+    let path = single_file(args)?
+    let text = read_source(path) ?? (fail fatal(tool, "cannot read file ${display(path)}"))
+    let rows = try { parse_csv(text, strict)? } catch { BadCsv {} => fail fatal(tool, "error while parsing CSV file: malformed data") }
+    if rows.len() == 0 { fail Stop { code: 1 } }
+    let names: Vec<str> = []
+    for cell in rows[0] {
+        let text = cell.clone()
+        for c in mut text { if c == ' ' || c == '\t' { c = '_' } }
+        names.push(field_name_arg(text) ?? (fail fatal(tool, "invalid field name '${std.text.from_utf8_lossy(text)}' in header")))
+    }
+    let set = Rset {}
+    if name is .Some(n) { set.set_type(n) }
+    for i in 1..rows.len() {
+        let r = Record {}
+        if rows[i].len() > names.len() { fail fatal(tool, "error while parsing CSV file: too many columns in row") }
+        for c in 0..rows[i].len() { if !omit_empty || rows[i][c].len() > 0 { r.elems.push(Elem.field(names[c], rows[i][c])) } }
+        set.items.push(Item.of(move r))
+    }
+    if rows.len() == 1 { fail Stop { code: 1 } }
+    let out: Vec<u8> = []
+    write_rset(mut out, set, Style {})
+    print(out)?
+}
+
+priv fn run_rec2csv(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let tool = "rec2csv"
+    let args = read_args(tool, argv, flags_of([("delim", "d", true), ("type", "t", true), ("sort", "S", true)], false))
+    let delim: u8 = ','
+    let name: Option<str> = .None
+    let by: Option<Vec<FexElem>> = .None
+    for o in args.options {
+        common_option(tool, o)?
+        match o.flag {
+            "delim" => delim = byte_at(o.value, 0),
+            "type" => name = .Some(std.text.from_utf8_lossy(o.value)),
+            _ => {
+                if by is .Some(_) { fail fatal(tool, "only one list of fields can be specified as a sorting criteria.") }
+                by = .Some(sort_list(tool, o.value, "invalid field name list in -S.")?)
+            }
+        }
+    }
+    let db = load_all(args)?
+    let out: Vec<u8> = []
+    for n in 0..db.sets.len() {
+        let own = db.sets[n].type_name()
+        if own != name && (name is .Some(_) || db.sets.len() != 1) { continue }
+        db.sets[n].sort(by.clone())
+        write_csv(mut out, db.sets[n], delim)
+    }
+    print(out)?
+}
+
+pub const TOOLS: [str; 9] = ["recsel", "recins", "recdel", "recset", "recinf", "recfix", "recfmt", "csv2rec", "rec2csv"]
+
+pub fn is_tool(name: str) -> bool {
+    for t in TOOLS { if t == name { return true } }
+    false
+}
+
+/// Runs a tool and returns its exit status.
+pub fn run_tool(tool: str, argv: Vec<Vec<u8>>) -> u8 needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Tty } {
+    try {
+        match tool {
+            "recsel" => run_recsel(argv)?,
+            "recins" => run_recins(argv)?,
+            "recdel" => run_recdel(argv)?,
+            "recset" => run_recset(argv)?,
+            "recinf" => run_recinf(argv)?,
+            "recfix" => run_recfix(argv)?,
+            "recfmt" => run_recfmt(argv)?,
+            "csv2rec" => run_csv2rec(argv)?,
+            _ => run_rec2csv(argv)?,
+        }
+        0u8
+    } catch { Stop { code } => code }
+}

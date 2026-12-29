@@ -1,0 +1,234 @@
+/// POSIX extended regular expressions, as glibc reads them. The pattern is rewritten in the syntax
+/// of the `regex` package, which does the matching.
+namespace recutils
+
+/// The pattern is not a regular expression.
+pub struct BadRegex {}
+
+pub struct Re {
+    priv fast: Option<regex.Matcher>
+    /// For back references and `\<`, which the fast engine doesn't have.
+    priv slow: Option<regex.PcreMatcher>
+}
+
+pub fn Re.is_match(re: Re, text: [u8]) -> bool {
+    if re.fast is .Some(m) { return regex.Matcher.is_match_bytes_at(m, text, 0) }
+    if re.slow is .Some(m) { return m.is_match(text) }
+    false
+}
+
+priv struct Rewrite {
+    out: str = ""
+    /// Where the last atom starts in `out`, if something can still be repeated.
+    atom: Option<u64> = .None
+    groups: Vec<u64> = []
+    closed: u64 = 0
+    slow: bool = false
+}
+
+priv fn push_literal(mut out: str, c: u32) {
+    if c < 128 && !is_word(c.to_u8()) && c > 32 { out.push("\\") }
+    out.push_scalar(c)
+}
+
+priv fn Rewrite.atom_text(mut w: Rewrite, text: str) {
+    w.atom = .Some(w.out.len())
+    w.out.push(text)
+}
+
+priv fn Rewrite.anchor(mut w: Rewrite, text: str) {
+    w.atom = .None
+    w.out.push(text)
+}
+
+priv fn Rewrite.repeat(mut w: Rewrite, times: str) fails { BadRegex } {
+    let .Some(at) = w.atom else { fail BadRegex {} }
+    let body: str = w.out[at..].clone()
+    w.out = w.out[0..at].clone()
+    w.out.push("(?:")
+    w.out.push(body)
+    w.out.push(times)
+    w.out.push(")")
+}
+
+/// Reads `{m,n}` after the brace at `at`, and returns where it ends.
+priv fn Rewrite.interval(mut w: Rewrite, p: str, at: u64) -> u64 fails { BadRegex } {
+    let i = at + 1
+    let min_end = i
+    while byte_at(p, min_end) >= '0' && is_digit(byte_at(p, min_end)) { min_end += 1 }
+    let has_min = min_end > i
+    let min: u64 = if has_min { std.num.parse_u64(p[i..min_end]) catch { _ => fail BadRegex {} } } else { 0 }
+    let max: Option<u64> = .Some(min)
+    i = min_end
+    if byte_at(p, i) == ',' {
+        i += 1
+        let max_end = i
+        while is_digit(byte_at(p, max_end)) { max_end += 1 }
+        max = .None
+        if max_end > i { max = .Some(std.num.parse_u64(p[i..max_end]) catch { _ => fail BadRegex {} }) }
+        i = max_end
+    } else if !has_min { fail BadRegex {} }
+    if byte_at(p, i) != '}' { fail BadRegex {} }
+    if max is .Some(m) {
+        if m < min || m > 32767 { fail BadRegex {} }
+        w.repeat("{$min,$m}")?
+    } else {
+        if min > 32767 { fail BadRegex {} }
+        w.repeat("{$min,}")?
+    }
+    i + 1
+}
+
+/// Reads the bracket expression at `at`, and returns where it ends.
+priv fn Rewrite.bracket(mut w: Rewrite, p: str, at: u64) -> u64 fails { BadRegex } {
+    let set = "["
+    let i = at + 1
+    if byte_at(p, i) == '^' {
+        set.push("^")
+        i += 1
+    }
+    let first = true
+    let low: Option<u32> = .None
+    loop {
+        if i >= p.len() { fail BadRegex {} }
+        let c = p.byte(i)
+        if c == ']' && !first { break }
+        first = false
+        let next = byte_at(p, i + 1)
+        let ch: u32 = 0
+        if c == '[' && (next == ':' || next == '=' || next == '.') {
+            let close = if next == ':' { ":]" } else if next == '=' { "=]" } else { ".]" }
+            let end = p.find_from(close, i + 2) catch { _ => fail BadRegex {} }
+            let inner: str = p[i + 2..end].clone()
+            i = end + 2
+            if next == ':' {
+                let known = ["alpha", "digit", "alnum", "upper", "lower", "space", "blank", "punct", "print", "graph", "cntrl", "xdigit"]
+                if !known.any({ k => k == inner }) { fail BadRegex {} }
+                set.push("[:$inner:]")
+                low = .None
+                continue
+            }
+            if inner.char_count() != 1 { fail BadRegex {} }
+            ch = inner.scalar_at(0)
+        } else {
+            ch = p.scalar_at(i)
+            i += std.text.scalar_len(c)
+        }
+        // `a-z`: the end of a range is read here too.
+        if byte_at(p, i) == '-' && i + 1 < p.len() && p.byte(i + 1) != ']' {
+            i += 1
+            let hi = p.scalar_at(i)
+            if hi == '[' && byte_at(p, i + 1) == '.' {
+                let end = p.find_from(".]", i + 2) catch { _ => fail BadRegex {} }
+                hi = p.scalar_at(i + 2)
+                i = end + 2
+            } else { i += std.text.scalar_len(p.byte(i)) }
+            if hi < ch { fail BadRegex {} }
+            push_literal(mut set, ch)
+            set.push("-")
+            push_literal(mut set, hi)
+        } else { push_literal(mut set, ch) }
+        low = .None
+    }
+    set.push("]")
+    w.atom_text(set)
+    i + 1
+}
+
+/// Reads the escape at `at`, and returns where it ends.
+priv fn Rewrite.escape(mut w: Rewrite, p: str, at: u64) -> u64 fails { BadRegex } {
+    if at + 1 >= p.len() { fail BadRegex {} }
+    let c = p.byte(at + 1)
+    if c >= '1' && c <= '9' {
+        if (c - '0').to_u64() > w.closed { fail BadRegex {} }
+        w.slow = true
+        w.atom_text("(?:\\${(c - '0')})")
+        return at + 2
+    }
+    match c {
+        'w' => w.atom_text("[_[:alnum:]]"),
+        'W' => w.atom_text("[^_[:alnum:]]"),
+        's' => w.atom_text("[[:space:]]"),
+        'S' => w.atom_text("[^[:space:]]"),
+        'b' => w.anchor("\\b"),
+        'B' => w.anchor("\\B"),
+        '<' => {
+            w.slow = true
+            w.anchor("\\b(?=\\w)")
+        }
+        '>' => {
+            w.slow = true
+            w.anchor("\\b(?<=\\w)")
+        }
+        '`' => w.anchor("\\A"),
+        '\'' => w.anchor("\\z"),
+        _ => {
+            let lit = ""
+            push_literal(mut lit, p.scalar_at(at + 1))
+            w.atom_text(lit)
+            return at + 1 + std.text.scalar_len(c)
+        }
+    }
+    at + 2
+}
+
+priv fn rewrite(p: str) -> Rewrite fails { BadRegex } {
+    let w = Rewrite {}
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        match c {
+            '\\' => {
+                i = w.escape(p, i)?
+                continue
+            }
+            '[' => {
+                i = w.bracket(p, i)?
+                continue
+            }
+            '{' => {
+                i = w.interval(p, i)?
+                continue
+            }
+            '*' => w.repeat("*")?,
+            '+' => w.repeat("+")?,
+            '?' => w.repeat("?")?,
+            '.' => w.atom_text("(?s:.)"),
+            '^' => w.anchor("\\A"),
+            '$' => w.anchor("\\z"),
+            '|' => w.anchor("|"),
+            '(' => {
+                w.groups.push(w.out.len())
+                w.anchor("(")
+            }
+            ')' if !w.groups.is_empty() => {
+                let start = w.groups.pop() ?? 0
+                w.out.push(")")
+                w.atom = .Some(start)
+                w.closed += 1
+            }
+            _ => {
+                let lit = ""
+                push_literal(mut lit, p.scalar_at(i))
+                w.atom_text(lit)
+                i += std.text.scalar_len(c)
+                continue
+            }
+        }
+        i += 1
+    }
+    if !w.groups.is_empty() { fail BadRegex {} }
+    w
+}
+
+pub fn Re.compile(pattern: [u8], ignore_case: bool) -> Re fails { BadRegex } {
+    let text = std.text.from_utf8_slice(pattern) catch { _ => fail BadRegex {} }
+    let w = rewrite(text)?
+    let body = if ignore_case { "(?i:${w.out})" } else { "(?:${w.out})" }
+    if !w.slow {
+        let fast = (try regex.Matcher.compile(body, ucp: true, budget: .Runtime)).ok()
+        if fast is .Some(_) { return Re { fast, slow: .None } }
+    }
+    let slow = regex.compile_pcre_with(body, regex.PcreOptions { need_captures: w.slow }) catch { regex.Refused { .. } => fail BadRegex {} }
+    Re { fast: .None, slow: .Some(slow) }
+}

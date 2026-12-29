@@ -1,0 +1,168 @@
+/// Work on whole record sets: sorting, grouping, `%auto` fields and renames.
+namespace recutils
+
+/// What the sort needs to know of one record: a value for each sort field.
+priv struct SortKey {
+    ranks: Vec<Rank> = []
+    values: Vec<Option<Vec<u8>>> = []
+}
+
+priv fn SortKey.of(r: Record, by: Vec<FexElem>, kinds: Vec<Option<Kind>>) -> SortKey needs { Dates } {
+    let k = SortKey {}
+    for i in 0..by.len() {
+        let value = r.value(by[i].name)
+        k.ranks.push(if value is .Some(v) { rank(kinds[i], v) } else { Rank.Bytes })
+        k.values.push(value)
+    }
+    k
+}
+
+/// Records without a field come first, and two that both lack it are not compared any further.
+priv fn SortKey.compare(a: SortKey, b: SortKey) -> Ordering {
+    for i in 0..a.values.len() {
+        match (a.values[i], b.values[i]) {
+            (.None, .None) => return .Equal,
+            (.None, .Some(_)) => return .Less,
+            (.Some(_), .None) => return .Greater,
+            (.Some(x), .Some(y)) => {
+                let o = compare_ranked(a.ranks[i], x, b.ranks[i], y)
+                if o != .Equal { return o }
+            }
+        }
+    }
+    .Equal
+}
+
+/// Values that are not of the field's type compare as bytes, against each other and against those
+/// that are. Mixed, they have no one right order.
+priv fn is_mixed(keys: Vec<SortKey>, field: u64) -> bool {
+    let bytes = false
+    let typed = false
+    for k in keys {
+        if k.values[field] is .None { continue }
+        if k.ranks[field] is .Bytes { bytes = true } else { typed = true }
+    }
+    bytes && typed
+}
+
+priv fn sort_order(keys: Vec<SortKey>, by: u64) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..keys.len()]
+    let mixed = false
+    for f in 0..by { if is_mixed(keys, f) { mixed = true } }
+    if !mixed {
+        order.sort_by({ a, b => keys[a].compare(keys[b]) })
+        return order
+    }
+    // The original adds records one by one with a binary search. Doing the same gives the same
+    // answer where there is no right one.
+    let out: Vec<u64> = []
+    for i in 0..keys.len() {
+        let low: u64 = 0
+        let high = out.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if keys[out[mid]].compare(keys[i]) == .Greater { high = mid } else { low = mid + 1 }
+        }
+        try { out.insert(low, i)? } catch { NotFound {} => () }
+    }
+    out
+}
+
+/// Sorts the records by the given fields, or else by those in `%sort`. Comments move to the top.
+pub fn Rset.sort(mut s: Rset, by: Option<Vec<FexElem>>) needs { Dates } {
+    let fields = by.clone() ?? s.props.order_by.clone()
+    if fields.len() == 0 { return }
+    let kinds: Vec<Option<Kind>> = [s.props.kind_of(f.name) for f in fields]
+    let old = std.mem.replace(mut s.items, [])
+    let records: Vec<Option<Item>> = []
+    let keys: Vec<SortKey> = []
+    for it in move old {
+        if it.is_record {
+            keys.push(SortKey.of(it.record, fields, kinds))
+            records.push(.Some(it))
+        } else {
+            s.items.push(it)
+        }
+    }
+    for i in sort_order(keys, fields.len()) { if std.mem.replace(mut records[i], .None) is .Some(it) { s.items.push(it) } }
+    // A list given for one sort stays in force for the next, unless the descriptor has its own.
+    let own = if s.descriptor is .Some(d) { d.has("%sort") } else { false }
+    if by is .Some(_) && !own { s.props.order_by = fields }
+}
+
+/// Folds each run of records that agree on the given fields into its first record.
+pub fn Rset.group(mut s: Rset, by: Vec<FexElem>) needs { Dates } {
+    let kinds: Vec<Option<Kind>> = [s.props.kind_of(f.name) for f in by]
+    let old = std.mem.replace(mut s.items, [])
+    let head: Option<(u64, SortKey)> = .None
+    for it in move old {
+        if !it.is_record {
+            s.items.push(it)
+            continue
+        }
+        let key = SortKey.of(it.record, by, kinds)
+        // A record that lacks one of the fields is a group of its own.
+        let whole = !key.values.any({ v => v is .None })
+        if head is .Some((at, first)) && whole && first.compare(key) == .Equal {
+            for e in it.record.elems { if !e.is_field() || !fex_has(by, e.name) { s.items[at].record.elems.push(e.clone()) } }
+            continue
+        }
+        head = if whole { .Some((s.items.len(), key)) } else { .None }
+        s.items.push(it)
+    }
+}
+
+/// One more than the largest number that `field` holds anywhere in the set, or 0.
+priv fn Rset.next_number(s: Rset, field: str) -> i32 {
+    let next: i32 = 0
+    for it in s.items {
+        if !it.is_record { continue }
+        for e in it.record.elems {
+            if e.name != field { continue }
+            if atoi_decimal(e.value) is .Some(n) { if n >= next { next = n.wrapping_add(1) } }
+        }
+    }
+    next
+}
+
+/// Fills in the `%auto` fields that `r` lacks.
+pub fn Rset.add_auto_fields(s: Rset, mut r: Record) needs { Dates, std.sys.Random } fails { std.os.Errno } {
+    for f in s.props.fields {
+        if !f.is_auto || r.has(f.name) { continue }
+        let .Some(kind) = s.props.kind_of(f.name) else { continue }
+        let value: str = match kind {
+            .Int | .Range => "${s.next_number(f.name)}",
+            .Date => Dates.stamp(),
+            .Uuid => std.Uuid.v4()?.text(),
+            _ => continue,
+        }
+        try { r.elems.insert(0, Elem.field(f.name, value))? } catch { NotFound {} => () }
+    }
+}
+
+priv fn renamed(names: Vec<FexElem>, from: str, to: str, sep: str) -> str {
+    let out = names.clone()
+    for e in mut out { if e.name == from { e.name = to.clone() } }
+    join_names(out, sep)
+}
+
+/// Renames a field where the descriptor mentions it. As in the original, that leaves out `%auto`,
+/// `%allowed` and `%constraint`.
+pub fn Rset.rename_field(mut s: Rset, from: str, to: str) {
+    let .Some(d) = std.mem.replace(mut s.descriptor, .None) else { return }
+    for e in mut d.elems {
+        match e.name {
+            "%type" => if parse_type_decl(e.value) is .Some(decl) {
+                let text = std.bytes.of_str(renamed(decl.fields, from, to, ","))
+                text.push(' ')
+                text.push_bytes(decl.what)
+                e.value = text
+            },
+            "%key" | "%mandatory" | "%unique" | "%prohibit" | "%confidential" | "%sort" | "%singular" => {
+                if (try parse_fex(e.value, .Simple)).ok() is .Some(names) { e.value = std.bytes.of_str(renamed(names, from, to, " ")) }
+            }
+            _ => (),
+        }
+    }
+    s.set_descriptor(.Some(d))
+}

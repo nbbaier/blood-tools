@@ -1,0 +1,146 @@
+/// Writes rec text.
+namespace recutils
+
+@derive(Copy, Eq)
+pub enum Mode {
+    /// `Name: value`.
+    Normal
+    /// Values alone, one to a line.
+    Values
+    /// Values alone, a record to a line.
+    Row
+    /// Lisp lists, as rec-mode in Emacs reads them.
+    Sexp
+}
+
+@derive(Copy)
+pub struct Style {
+    pub mode: Mode = Mode.Normal
+    /// No empty lines between records.
+    pub collapse: bool = false
+    pub skip_comments: bool = false
+}
+
+priv fn push_sexp(mut out: Vec<u8>, text: [u8], escape: bool) {
+    out.push('"')
+    for c in text {
+        if c == '\n' {
+            out.push_str("\\n")
+            continue
+        }
+        if escape && (c == '"' || c == '\\') { out.push('\\') }
+        out.push(c)
+    }
+    out.push('"')
+}
+
+pub fn write_comment(mut out: Vec<u8>, text: [u8], style: Style) {
+    if style.mode == .Sexp {
+        out.push_str("(comment ")
+        push_sexp(mut out, text, false)
+        out.push(')')
+        return
+    }
+    out.push('#')
+    for c in text {
+        out.push(c)
+        if c == '\n' { out.push('#') }
+    }
+}
+
+pub fn write_field(mut out: Vec<u8>, name: str, value: [u8], offset: i64, style: Style) {
+    match style.mode {
+        .Sexp => {
+            out.push_str("(field ")
+            if offset >= 0 { out.push_i64(offset) }
+            out.push_str(" \"")
+            out.push_str(name)
+            out.push_str("\" ")
+            push_sexp(mut out, value, true)
+            out.push(')')
+        }
+        .Normal => {
+            out.push_str(name)
+            out.push(':')
+            if value.len() == 0 { return }
+            out.push(' ')
+            let from: u64 = 0
+            while from <= value.len() {
+                let stop = std.bytes.find_byte(value, from, value.len(), '\n')
+                out.push_bytes(value[from..stop])
+                if stop < value.len() { out.push_str("\n+ ") }
+                from = stop + 1
+            }
+        }
+        .Values | .Row => out.push_bytes(value),
+    }
+}
+
+/// Writes a record without the newline that ends its last line.
+pub fn write_record(mut out: Vec<u8>, r: Record, style: Style) {
+    if style.mode == .Sexp {
+        out.push_str("(record ")
+        if r.offset >= 0 { out.push_i64(r.offset) }
+        out.push_str(" (\n")
+    }
+    let fields = r.num_fields()
+    let seen: u64 = 0
+    for i in 0..r.elems.len() {
+        let last = i + 1 == r.elems.len()
+        if r.elems[i].is_field() {
+            write_field(mut out, r.elems[i].name, r.elems[i].value, r.elems[i].offset, style)
+            seen += 1
+            if style.mode == .Row && seen != fields {
+                out.push(' ')
+            } else if if style.skip_comments { seen != fields } else { !last } {
+                out.push('\n')
+            }
+        } else if !style.skip_comments && (style.mode == .Normal || style.mode == .Sexp) {
+            write_comment(mut out, r.elems[i].value, style)
+            if !last { out.push('\n') }
+        }
+    }
+    if style.mode == .Sexp { out.push_str("))") }
+}
+
+pub fn write_rset(mut out: Vec<u8>, s: Rset, style: Style) {
+    let n = s.items.len()
+    let written = false
+    if n == 0 {
+        if s.descriptor is .Some(d) {
+            write_record(mut out, d, style)
+            out.push('\n')
+        }
+        return
+    }
+    for i in 0..n {
+        if i != 0 { out.push('\n') }
+        if i == s.descriptor_pos {
+            if s.descriptor is .Some(d) {
+                write_record(mut out, d, style)
+                out.push_str("\n\n")
+                written = true
+            }
+        }
+        if s.items[i].is_record {
+            write_record(mut out, s.items[i].record, style)
+        } else if !style.skip_comments {
+            write_comment(mut out, s.items[i].note, style)
+        }
+        if !style.collapse || i + 1 == n { out.push('\n') }
+    }
+    if !written && s.descriptor_pos >= n {
+        if s.descriptor is .Some(d) {
+            out.push('\n')
+            write_record(mut out, d, style)
+            out.push('\n')
+        }
+    }
+}
+
+pub fn write_db(mut out: Vec<u8>, db: Db, style: Style) {
+    for i in 0..db.sets.len() {
+        if i != 0 { out.push('\n') }
+        write_rset(mut out, db.sets[i], style)
+    }
+}

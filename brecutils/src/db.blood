@@ -1,0 +1,384 @@
+/// Finding records in a database, and adding, removing and changing them.
+namespace recutils
+
+/// Which records an operation is about. With nothing set, it is about all of them.
+pub struct Selection {
+    /// Positions, as `(from, to)` with both ends in.
+    pub numbers: Vec<(u64, u64)> = []
+    pub sex: Option<Sex> = .None
+    /// Text that some field has to contain.
+    pub quick: Option<Vec<u8>> = .None
+    /// How many records to pick at random.
+    pub random: u64 = 0
+    pub ignore_case: bool = false
+}
+
+pub fn Selection.is_all(s: Selection) -> bool { s.numbers.is_empty() && s.sex is .None && s.quick is .None && s.random == 0 }
+
+priv fn contains(value: [u8], text: [u8], ignore_case: bool) -> bool {
+    if text.len() == 0 { return true }
+    if !ignore_case { return std.bytes.find(value, 0, value.len(), text) < value.len() }
+    if text.len() > value.len() { return false }
+    for at in 0..value.len() - text.len() + 1 {
+        let same = true
+        for i in 0..text.len() {
+            if lower(value[at + i]) != lower(text[i]) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 32 } else { c } }
+
+/// `n` different positions below `total`, or all of them.
+priv fn pick_random(n: u64, total: u64) -> Vec<(u64, u64)> needs { std.sys.Random } fails { std.os.Errno } {
+    let all: Vec<u64> = [i for i in 0..total]
+    let out: Vec<(u64, u64)> = []
+    while out.len() < n && all.len() > 0 {
+        let word: u64 = 0
+        for b in std.sys.Random.bytes(8)? { word = (word << 8) | b.to_u64() }
+        if (try all.swap_remove(word % all.len())).ok() is .Some(i) { out.push((i, i)) }
+    }
+    out
+}
+
+/// Positions in `s.items` of the records that `sel` selects.
+priv fn Rset.select(s: Rset, sel: Selection) -> Vec<u64> needs { Dates, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    let numbers = if sel.random > 0 { pick_random(sel.random, s.num_records())? } else { sel.numbers.clone() }
+    let work = SexWork {}
+    let out: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..s.items.len() {
+        if !s.items[i].is_record { continue }
+        let hit = if sel.quick is .Some(text) {
+            s.items[i].record.elems.any({ e => e.is_field() && contains(e.value, text, sel.ignore_case) })
+        } else if sel.sex is .Some(sex) {
+            sex.eval(s.items[i].record, mut work) ?? false
+        } else if sel.random > 0 || numbers.len() > 0 {
+            numbers.any({ range => n >= range.0 && n <= range.1 })
+        } else {
+            true
+        }
+        if hit { out.push(i) }
+        n += 1
+    }
+    out
+}
+
+/// The record set of a type, or the one without a type.
+pub fn Db.find(db: Db, name: Option<str>) -> Option<u64> { db.sets.find_index({ s => s.type_name() == name }) }
+
+/// Like [[Db.find]], but a database with a single record set needs no name for it.
+priv fn Db.find_or_only(db: Db, name: Option<str>) -> Option<u64> {
+    if db.find(name) is .Some(i) { return .Some(i) }
+    if name is .None && db.sets.len() == 1 { .Some(0) } else { .None }
+}
+
+/// Joins each record of `left` with the records of `right` whose key its `field` names.
+priv fn join(left: Rset, right: Rset, left_name: str, field: str) -> Rset {
+    let out = Rset {}
+    let d = Record {}
+    d.elems.push(Elem.field("%rec", "${left_name}_$field"))
+    out.set_descriptor(.Some(d))
+    let .Some(key) = right.props.key() else { return out }
+    // Where a record has several key fields, the original looks up the second foreign key among the
+    // second ones, and so on. It stops at the first record that has no such field.
+    let rounds: Vec<Map<Vec<u8>, Vec<u64>>> = []
+    loop {
+        let index: Map<Vec<u8>, Vec<u64>> = Map.new()
+        for i in 0..right.items.len() {
+            if !right.items[i].is_record { continue }
+            let .Some(at) = right.items[i].record.index_of(key, rounds.len()) else { break }
+            index.update_or_insert(right.items[i].record.elems[at].value.clone(), { => [i] }, { v => v.push(i) })
+        }
+        if index.len() == 0 { break }
+        rounds.push(index)
+    }
+    for it in left.items {
+        if !it.is_record { continue }
+        let wanted: Vec<Vec<u8>> = []
+        for e in it.record.elems { if e.name == field && !wanted.any({ w => w == e.value }) { wanted.push(e.value.clone()) } }
+        for k in 0..it.record.count(field) {
+            if k >= rounds.len() { break }
+            let hits: Vec<u64> = []
+            for w in wanted { if rounds[k].get_view(w) is .Some(found) { for i in found { hits.push(i) } } }
+            hits.sort()
+            for i in hits {
+                let r = it.record.clone()
+                r.remove(field, .None)
+                for e in right.items[i].record.elems {
+                    if !e.is_field() { continue }
+                    let copy = e.clone()
+                    copy.name = "${field}_${e.name}"
+                    if copy.name != field { r.elems.push(copy) }
+                }
+                out.items.push(Item.of(move r))
+            }
+        }
+    }
+    out
+}
+
+priv enum Tally { Count, Avg, Sum, Min, Max }
+
+priv const TALLIES: [(str, Tally); 5] = [("count", Tally.Count), ("avg", Tally.Avg), ("sum", Tally.Sum), ("min", Tally.Min), ("max", Tally.Max)]
+
+priv fn find_tally(name: str) -> Option<Tally> {
+    for (n, t) in TALLIES {
+        if name.len() == n.len() && contains(name, n, true) { return .Some(t) }
+    }
+    .None
+}
+
+/// Whether there is an aggregate function of that name, in upper or lower case.
+pub fn is_aggregate(name: str) -> bool { find_tally(name) is .Some(_) }
+
+priv fn tally_record(t: Tally, r: Record, field: str) -> f64 {
+    // The odd start for the largest is the original's: the smallest number above zero.
+    let acc: f64 = match t {
+        .Min => 1.7976931348623157e308,
+        .Max => 2.2250738585072014e-308,
+        _ => 0.0,
+    }
+    let n: u64 = 0
+    for e in r.elems {
+        if e.name != field { continue }
+        let .Some(x) = atod(e.value) else { continue }
+        n += 1
+        acc = join_tally(t, acc, x)
+    }
+    if t is .Avg && n > 0 { acc / n.to_f64() } else { acc }
+}
+
+priv fn join_tally(t: Tally, a: f64, b: f64) -> f64 {
+    match t {
+        .Min => if a < b { a } else { b },
+        .Max => if a > b { a } else { b },
+        _ => a + b,
+    }
+}
+
+/// The value of an aggregate function over one record, or over a whole set.
+priv fn aggregate(t: Tally, s: Rset, r: Option<Record>, field: str) -> str {
+    if t is .Count {
+        if r is .Some(one) { return "${one.count(field)}" }
+        let n: u64 = 0
+        for it in s.items { if it.is_record { n += it.record.count(field) } }
+        return "$n"
+    }
+    if r is .Some(one) { return fmt_g(tally_record(t, one, field)) }
+    let acc = tally_record(t, Record {}, field)
+    for it in s.items { if it.is_record { acc = join_tally(t, acc, tally_record(t, it.record, field)) } }
+    if t is .Avg && s.num_records() > 0 { acc /= s.num_records().to_f64() }
+    fmt_g(acc)
+}
+
+/// The fields of `r` that `fex` names, in the order of `fex`. Without a record, aggregates cover
+/// the whole set.
+priv fn project(s: Rset, r: Option<Record>, fex: Vec<FexElem>) -> Record {
+    let out = Record {}
+    if r is .Some(one) {
+        out.source = one.source.clone()
+        out.line = one.line
+        out.offset = one.offset
+    }
+    for f in fex {
+        if f.func.len() > 0 {
+            let .Some(t) = find_tally(f.func) else { continue }
+            let name = if f.alias.len() > 0 { f.alias.clone() } else { "${f.func}_${f.name}" }
+            out.elems.push(Elem.field(name, aggregate(t, s, r, f.name)))
+            continue
+        }
+        let .Some(one) = r else { continue }
+        let nth: u64 = 0
+        for e in one.elems {
+            if e.name != f.name || !e.is_field() { continue }
+            if f.covers(nth) {
+                let copy = e.clone()
+                if f.alias.len() > 0 { copy.name = f.alias.clone() }
+                out.elems.push(copy)
+            }
+            nth += 1
+        }
+    }
+    out
+}
+
+pub struct Query {
+    pub type_name: Option<str> = .None
+    pub join: Option<str> = .None
+    pub sel: Selection = Selection {}
+    /// The fields to return; all if not given.
+    pub fex: Option<Vec<FexElem>> = .None
+    pub password: Option<Vec<u8>> = .None
+    pub group_by: Option<Vec<FexElem>> = .None
+    pub sort_by: Option<Vec<FexElem>> = .None
+    pub descriptor: bool = false
+    pub uniq: bool = false
+}
+
+/// Answers a query with a new record set. The record set in `db` may come out sorted or grouped.
+pub fn Db.query(mut db: Db, q: Query) -> Rset needs { Dates, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    let out = Rset {}
+    let .Some(at) = db.find_or_only(q.type_name) else { return out }
+    let set = std.mem.replace(mut db.sets[at], Rset {})
+    if q.join is .Some(field) && q.type_name is .Some(name) {
+        let target = ""
+        if set.props.type_of(field) is .Some(t) && t.kind is .Rec { target = t.target.clone() }
+        if target == name {
+            let other = set.clone()
+            set = join(set, other, name, field)
+        } else if target.len() > 0 && db.find(.Some(target)) is .Some(other) {
+            set = join(set, db.sets[other], name, field)
+        }
+    }
+    if q.descriptor { out.set_descriptor(set.descriptor.clone()) }
+    if q.fex is .Some(fex) && q.group_by is .None && fex.all({ f => f.func.len() > 0 }) {
+        let r = project(set, .None, fex)
+        out.items.push(Item.of(move r))
+        return out
+    }
+    if q.group_by is .Some(by) {
+        set.sort(.Some(by.clone()))
+        set.group(by)
+    }
+    set.sort(q.sort_by)
+    for i in set.select(q.sel)? {
+        let r = if q.fex is .Some(fex) { project(set, .Some(set.items[i].record.clone()), fex) } else { set.items[i].record.clone() }
+        if r.elems.len() == 0 { continue }
+        if q.password is .Some(p) { set.decrypt_record(mut r, p) }
+        if q.uniq { r.uniq() }
+        out.items.push(Item.of(move r))
+    }
+    out
+}
+
+/// Adds `r` to a record set, which is made if it isn't there, or puts it in the place of the
+/// selected records.
+pub fn Db.insert(mut db: Db, name: Option<str>, sel: Selection, move r: Record, password: Option<Vec<u8>>, auto: bool)
+    needs { Dates, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    if r.num_fields() == 0 { return }
+    let .Some(at) = db.find(name) else {
+        if !sel.is_all() { return }
+        let set = Rset {}
+        set.items.push(Item.of(move r))
+        if name is .Some(n) {
+            set.set_type(n)
+            db.sets.push(set)
+        } else {
+            try { db.sets.insert(0, set)? } catch { NotFound {} => () }
+        }
+        return
+    }
+    if auto { db.sets[at].add_auto_fields(mut r)? }
+    if password is .Some(p) { db.sets[at].encrypt_record(mut r, p)? }
+    if !sel.is_all() {
+        for i in db.sets[at].select(sel)? { db.sets[at].items[i] = Item.of(r.clone()) }
+        return
+    }
+    let place = db.sets[at].descriptor_pos
+    for i in 0..db.sets[at].items.len() { if db.sets[at].items[i].is_record { place = i + 1 } }
+    if place > db.sets[at].items.len() { place = db.sets[at].items.len() }
+    try { db.sets[at].items.insert(place, Item.of(move r))? } catch { NotFound {} => () }
+}
+
+/// The text a field or record has in a file, without the newline that ends it.
+priv fn elem_text(e: Elem) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_field(mut out, e.name, e.value, -1, Style {})
+    out
+}
+
+/// Removes the selected records, or turns them into comments.
+pub fn Db.delete(mut db: Db, name: Option<str>, sel: Selection, comment_out: bool) needs { Dates, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    let .Some(at) = db.find_or_only(name) else { return }
+    let hits = db.sets[at].select(sel)?
+    if comment_out {
+        for i in hits {
+            let text: Vec<u8> = []
+            write_record(mut text, db.sets[at].items[i].record, Style {})
+            db.sets[at].items[i] = Item.comment(text)
+        }
+        return
+    }
+    let old = std.mem.replace(mut db.sets[at].items, [])
+    let next: u64 = 0
+    let i: u64 = 0
+    for it in move old {
+        if next < hits.len() && hits[next] == i { next += 1 } else { db.sets[at].items.push(it) }
+        i += 1
+    }
+}
+
+pub enum Change {
+    Rename(str)
+    Set(Vec<u8>)
+    Add(Vec<u8>)
+    /// Set, or add where there is no such field.
+    SetAdd(Vec<u8>)
+    Delete
+    Comment
+}
+
+priv fn change_values(mut r: Record, fex: Vec<FexElem>, value: Vec<u8>, add: bool) {
+    for f in fex {
+        let nth: u64 = 0
+        for e in mut r.elems {
+            if !e.is_field() || e.name != f.name { continue }
+            if f.covers(nth) { e.value = value.clone() }
+            nth += 1
+        }
+        if add && nth == 0 { r.elems.push(Elem.field(f.name, value)) }
+    }
+}
+
+priv fn drop_fields(mut r: Record, fex: Vec<FexElem>, comment_out: bool) {
+    for f in fex {
+        let nth: u64 = 0
+        for e in mut r.elems {
+            if !e.is_field() || e.name != f.name { continue }
+            if f.covers(nth) { e.mark = true }
+            nth += 1
+        }
+    }
+    let old = std.mem.replace(mut r.elems, [])
+    for e in move old {
+        if !e.mark { r.elems.push(e) } else if comment_out { r.elems.push(Elem.comment(elem_text(e))) }
+    }
+}
+
+/// Changes the fields that `fex` names in the selected records.
+pub fn Db.change(mut db: Db, name: Option<str>, sel: Selection, fex: Vec<FexElem>, what: Change)
+    needs { Dates, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    let .Some(at) = db.find_or_only(name) else { return }
+    let first = true
+    for i in db.sets[at].select(sel)? {
+        match what {
+            .Set(value) => change_values(mut db.sets[at].items[i].record, fex, value, false),
+            .SetAdd(value) => change_values(mut db.sets[at].items[i].record, fex, value, true),
+            .Add(value) => for f in fex { db.sets[at].items[i].record.elems.push(Elem.field(f.name, value)) },
+            .Delete => drop_fields(mut db.sets[at].items[i].record, fex, false),
+            .Comment => drop_fields(mut db.sets[at].items[i].record, fex, true),
+            .Rename(to) => {
+                let hit = false
+                let nth: u64 = 0
+                for e in mut db.sets[at].items[i].record.elems {
+                    if !e.is_field() || e.name != fex[0].name { continue }
+                    if fex[0].covers(nth) {
+                        e.name = to.clone()
+                        hit = true
+                    }
+                    nth += 1
+                }
+                // The descriptor follows when the whole set is renamed and its first record has
+                // the field.
+                if hit && first && sel.is_all() { db.sets[at].rename_field(fex[0].name, to) }
+            }
+        }
+        first = false
+    }
+}

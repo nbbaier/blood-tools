@@ -1,0 +1,887 @@
+/// Dates in the free forms that GNU's `parse_datetime` reads: "2 days ago", "17 Jun 1992 10:00 CET".
+namespace recutils
+
+/// A moment, in seconds and nanoseconds since 1970 UTC.
+@derive(Copy, Eq, Ord)
+pub struct Stamp {
+    pub secs: i64
+    pub nanos: i64 = 0
+}
+
+/// The current time and time zone, which many dates are relative to.
+pub shareable service Dates {
+    fn parse(text: [u8]) -> Option<Stamp>;
+    /// The current local time, as `%auto` fields of type `date` hold it.
+    fn stamp() -> str;
+}
+
+/// The machine's clock, and the zone that `TZ` or `/etc/localtime` names.
+pub layer Dates.Live(move zone: time.TimeZone, now: Stamp): Dates needs { std.sys.Fs } {
+    fn parse(text: [u8]) -> Option<Stamp> { parse_date(text, now, zone) }
+    fn stamp() -> str { format_rfc822(now, zone) }
+}
+
+/// A set time in UTC, for tests.
+pub layer Dates.Fixed: Dates {
+    fn parse(text: [u8]) -> Option<Stamp> {
+        provide { std.sys.Fs.Empty } { parse_date(text, FIXED, time.TimeZone.utc()) }
+    }
+    fn stamp() -> str { format_rfc822(FIXED, time.TimeZone.utc()) }
+}
+
+/// Wednesday 2020-01-15 12:30:45 UTC.
+priv const FIXED: Stamp = Stamp { secs: 1579091445 }
+
+pub fn now_stamp() -> Stamp needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    Stamp { secs: std.i64.div_floor(ns, 1000000000), nanos: std.i64.rem_floor(ns, 1000000000) }
+}
+
+pub fn local_zone() -> time.TimeZone needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("TZ") is .Some(name) { return load_zone(name) }
+    zone_file("/etc/localtime") ?? time.TimeZone.utc()
+}
+
+priv fn zone_file(path: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { return .None }
+    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded(real, 1048576)).ok() else { return .None }
+    (try time.TimeZone.parse(bytes)).ok()
+}
+
+/// A zone by file name (`Europe/Oslo`) or by rule (`CET-1CEST,M3.5.0,M10.5.0/3`). UTC if unknown.
+priv fn load_zone(name: str) -> time.TimeZone needs { std.sys.Fs } {
+    let from: u64 = if name.starts_with(":") { 1 } else { 0 }
+    let id: str = name[from..].clone()
+    if id.is_empty() { return time.TimeZone.utc() }
+    if id.starts_with("/") { return zone_file(id) ?? time.TimeZone.utc() }
+    if !id.contains("..") && zone_file("/usr/share/zoneinfo/$id") is .Some(z) { return z }
+    // A zone file with nothing in it but the rule.
+    let bytes: Vec<u8> = []
+    for _ in 0..2 {
+        bytes.push_str("TZif2")
+        for _ in 0..15 { bytes.push(0) }
+        for n in [0u32, 0, 0, 0, 1, 1] { bytes.push_u32_be(n) }
+        for _ in 0..7 { bytes.push(0) }
+    }
+    bytes.push('\n')
+    bytes.push_str(id)
+    bytes.push('\n')
+    (try time.TimeZone.parse(bytes)).ok() ?? time.TimeZone.utc()
+}
+
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+priv const DAYS: str = "SunMonTueWedThuFriSat"
+
+/// `strftime("%a, %d %b %Y %T %z")`.
+priv fn format_rfc822(at: Stamp, zone: time.TimeZone) -> str {
+    let offset = zone.offset_at(at.secs).offset_secs.to_i64()
+    let local = at.secs + offset
+    let days = std.i64.div_floor(local, 86400)
+    let s = local - days * 86400
+    let c = civil(days)
+    let w = weekday(days).to_u64() * 3
+    let m = (c.month - 1).to_u64() * 3
+    let sign = if offset < 0 { "-" } else { "+" }
+    let off = if offset < 0 { 0 - offset } else { offset }
+    "${DAYS[w..w + 3]}, ${pad2(c.day)} ${MONTHS[m..m + 3]} ${c.year} ${pad2(s / 3600)}:${pad2(s / 60 % 60)}:${pad2(s % 60)} $sign${pad2(off / 3600)}${pad2(off / 60 % 60)}"
+}
+
+// Calendar arithmetic on wide years, the way `mktime` normalises.
+
+@derive(Copy)
+priv struct Civil { year: i64, month: i64, day: i64 }
+
+priv fn civil(days: i64) -> Civil {
+    let z = days + 719468
+    let era = std.i64.div_floor(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+/// Days since 1970 of any year, month and day, in range or not.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let m0 = month - 1
+    let y = year + std.i64.div_floor(m0, 12)
+    let m = std.i64.rem_floor(m0, 12) + 1
+    if m <= 2 { y -= 1 }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 + day - 1
+}
+
+/// 0 is Sunday.
+priv fn weekday(days: i64) -> i64 { std.i64.rem_floor(days + 4, 7) }
+
+// Tokens.
+
+@derive(Copy, Eq)
+priv enum Tok {
+    End
+    Bad
+    /// `:`, `/`, `,` or `@`, in `value`.
+    Char
+    /// Digits, and digits after a sign; with a fraction, `Decimal`.
+    Number
+    Signed
+    Decimal
+    SignedDecimal
+    Month
+    Day
+    DayZone
+    LocalZone
+    Zone
+    /// The letter T, a zone or the mark between date and time.
+    LetterT
+    Meridian
+    Ordinal
+    Ago
+    Dst
+    YearUnit
+    MonthUnit
+    DayUnit
+    HourUnit
+    MinuteUnit
+    SecondUnit
+    DayShift
+}
+
+@derive(Copy)
+priv struct Token {
+    kind: Tok
+    value: i64 = 0
+    nanos: i64 = 0
+    digits: u64 = 0
+    negative: bool = false
+}
+
+/// The zone names in use around now, with their daylight saving flag, or -1 if a name has both.
+priv struct LocalNames { names: Vec<(str, i64)> }
+
+priv fn local_names(zone: time.TimeZone, now: i64) -> LocalNames {
+    let first = zone.offset_at(now)
+    let out: Vec<(str, i64)> = [(first.abbrev.clone(), if first.is_dst { 1 } else { 0 })]
+    for quarter: i64 in 1..4 {
+        let probe = zone.offset_at(now + quarter * 7776000)
+        if probe.is_dst == first.is_dst { continue }
+        if probe.abbrev == first.abbrev { return LocalNames { names: [(first.abbrev.clone(), -1)] } }
+        out.push((probe.abbrev.clone(), if probe.is_dst { 1 } else { 0 }))
+        break
+    }
+    LocalNames { names: out }
+}
+
+priv const MONTH_WORDS: [str; 13] = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER", "SEPT"]
+priv const DAY_WORDS: [str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"]
+
+priv fn day_or_month(word: str) -> Option<Token> {
+    let abbrev = word.len() == 3 || (word.len() == 4 && word.byte(3) == '.')
+    let key: str = if abbrev { word[0..3].clone() } else { word.clone() }
+    for i in 0..13 {
+        if if abbrev { MONTH_WORDS[i].starts_with(key) } else { MONTH_WORDS[i] == key } {
+            return .Some(Token { kind: .Month, value: if i == 12 { 9 } else { i.to_i64() + 1 } })
+        }
+    }
+    for i in 0..7 {
+        if if abbrev { DAY_WORDS[i].starts_with(key) } else { DAY_WORDS[i] == key } {
+            return .Some(Token { kind: .Day, value: i.to_i64() })
+        }
+    }
+    let day: i64 = match key {
+        "TUES" => 2,
+        "WEDNES" => 3,
+        "THUR" | "THURS" => 4,
+        _ => return .None,
+    }
+    .Some(Token { kind: .Day, value: day })
+}
+
+priv fn zone_word(word: str, local: LocalNames) -> Option<Token> {
+    if word == "GMT" || word == "UT" || word == "UTC" { return .Some(Token { kind: .Zone }) }
+    for n in local.names { if n.0 == word { return .Some(Token { kind: .LocalZone, value: n.1 }) } }
+    // Minutes east of UTC; daylight saving zones hold their standard offset.
+    let (minutes, summer): (i64, bool) = match word {
+        "WET" => (0, false),
+        "WEST" | "BST" => (0, true),
+        "ART" | "BRT" => (-180, false),
+        "BRST" => (-180, true),
+        "NST" => (-210, false),
+        "NDT" => (-210, true),
+        "AST" | "CLT" => (-240, false),
+        "ADT" | "CLST" => (-240, true),
+        "EST" => (-300, false),
+        "EDT" => (-300, true),
+        "CST" => (-360, false),
+        "CDT" => (-360, true),
+        "MST" => (-420, false),
+        "MDT" => (-420, true),
+        "PST" => (-480, false),
+        "PDT" => (-480, true),
+        "AKST" => (-540, false),
+        "AKDT" => (-540, true),
+        "HST" | "HAST" => (-600, false),
+        "HADT" => (-600, true),
+        "SST" => (-720, false),
+        "WAT" | "CET" | "MET" | "MEZ" => (60, false),
+        "CEST" | "MEST" | "MESZ" => (60, true),
+        "EET" | "CAT" | "SAST" => (120, false),
+        "EEST" => (120, true),
+        "EAT" | "MSK" => (180, false),
+        "MSD" => (180, true),
+        "IST" => (330, false),
+        "SGT" => (480, false),
+        "KST" | "JST" => (540, false),
+        "GST" => (600, false),
+        "NZST" => (720, false),
+        "NZDT" => (720, true),
+        _ => return .None,
+    }
+    .Some(Token { kind: if summer { .DayZone } else { .Zone }, value: minutes * 60 })
+}
+
+priv fn unit_word(word: str) -> Option<Token> {
+    let (kind, value): (Tok, i64) = match word {
+        "YEAR" => (.YearUnit, 1),
+        "MONTH" => (.MonthUnit, 1),
+        "FORTNIGHT" => (.DayUnit, 14),
+        "WEEK" => (.DayUnit, 7),
+        "DAY" => (.DayUnit, 1),
+        "HOUR" => (.HourUnit, 1),
+        "MINUTE" | "MIN" => (.MinuteUnit, 1),
+        "SECOND" | "SEC" => (.SecondUnit, 1),
+        _ => return .None,
+    }
+    .Some(Token { kind, value })
+}
+
+priv fn relative_word(word: str) -> Option<Token> {
+    let (kind, value): (Tok, i64) = match word {
+        "TOMORROW" => (.DayShift, 1),
+        "YESTERDAY" => (.DayShift, -1),
+        "TODAY" | "NOW" => (.DayShift, 0),
+        "LAST" => (.Ordinal, -1),
+        "THIS" => (.Ordinal, 0),
+        "NEXT" | "FIRST" => (.Ordinal, 1),
+        "THIRD" => (.Ordinal, 3),
+        "FOURTH" => (.Ordinal, 4),
+        "FIFTH" => (.Ordinal, 5),
+        "SIXTH" => (.Ordinal, 6),
+        "SEVENTH" => (.Ordinal, 7),
+        "EIGHTH" => (.Ordinal, 8),
+        "NINTH" => (.Ordinal, 9),
+        "TENTH" => (.Ordinal, 10),
+        "ELEVENTH" => (.Ordinal, 11),
+        "TWELFTH" => (.Ordinal, 12),
+        "AGO" => (.Ago, -1),
+        "HENCE" => (.Ago, 1),
+        _ => return .None,
+    }
+    .Some(Token { kind, value })
+}
+
+/// Hours east of UTC for a military zone letter.
+priv fn military(c: u8) -> Option<Token> {
+    let hours: i64 = 0
+    if c >= 'A' && c <= 'I' { hours = (c - 'A').to_i64() + 1 } else if c >= 'K' && c <= 'M' { hours = (c - 'K').to_i64() + 10 } else if c >= 'N' && c <= 'Y' { hours = -1 - (c - 'N').to_i64() } else if c != 'Z' { return .None }
+    if c == 'T' { return .Some(Token { kind: .LetterT }) }
+    .Some(Token { kind: .Zone, value: hours * 3600 })
+}
+
+priv fn word_token(word: str, local: LocalNames) -> Token {
+    if word == "AM" || word == "A.M." { return Token { kind: .Meridian, value: 0 } }
+    if word == "PM" || word == "P.M." { return Token { kind: .Meridian, value: 12 } }
+    if day_or_month(word) is .Some(t) { return t }
+    if zone_word(word, local) is .Some(t) { return t }
+    if word == "DST" { return Token { kind: .Dst } }
+    if unit_word(word) is .Some(t) { return t }
+    if word.ends_with("S") {
+        let single: str = word[0..word.len() - 1].clone()
+        if unit_word(single) is .Some(t) { return t }
+    }
+    if relative_word(word) is .Some(t) { return t }
+    if word.len() == 1 {
+        if military(word.byte(0)) is .Some(t) { return t }
+    }
+    if word.contains(".") {
+        if zone_word(word.replace(".", ""), local) is .Some(t) { return t }
+    }
+    Token { kind: .Bad }
+}
+
+priv fn number_token(s: [u8], mut at: u64, sign: i64) -> Token {
+    let start = at
+    let value: i64 = 0
+    while is_digit(byte_at(s, at)) {
+        let d = (s[at] - '0').to_i64()
+        value = try { add(mul(value, 10)?, if sign < 0 { 0 - d } else { d })? } catch { BadDate {} => return Token { kind: .Bad } }
+        at += 1
+    }
+    let digits = at - start
+    let c = byte_at(s, at)
+    if (c != '.' && c != ',') || !is_digit(byte_at(s, at + 1)) {
+        return Token { kind: if sign == 0 { .Number } else { .Signed }, value, digits, negative: sign < 0 }
+    }
+    at += 1
+    let nanos: i64 = 0
+    for _ in 0..9 {
+        nanos *= 10
+        if is_digit(byte_at(s, at)) {
+            nanos += (s[at] - '0').to_i64()
+            at += 1
+        }
+    }
+    let more = false
+    while is_digit(byte_at(s, at)) {
+        if s[at] != '0' { more = true }
+        at += 1
+    }
+    if sign < 0 {
+        if more { nanos += 1 }
+        if nanos != 0 {
+            value = value.wrapping_sub(1)
+            nanos = 1000000000 - nanos
+        }
+    }
+    Token { kind: if sign == 0 { .Decimal } else { .SignedDecimal }, value, nanos }
+}
+
+priv fn tokenize(s: [u8], local: LocalNames) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if is_space(c) {
+            i += 1
+        } else if is_digit(c) {
+            out.push(number_token(s, mut i, 0))
+        } else if c == '-' || c == '+' {
+            i += 1
+            while i < s.len() && is_space(s[i]) { i += 1 }
+            // A sign with no number after it says nothing.
+            if is_digit(byte_at(s, i)) { out.push(number_token(s, mut i, if c == '-' { -1 } else { 1 })) }
+        } else if is_letter(c) {
+            let word = ""
+            while i < s.len() && (is_letter(s[i]) || s[i] == '.') {
+                if word.len() < 19 { word.push_byte(std.text.ascii_upper(s[i])) }
+                i += 1
+            }
+            out.push(word_token(word, local))
+        } else if c == '(' {
+            let depth: u64 = 0
+            loop {
+                if i >= s.len() { break }
+                if s[i] == '(' { depth += 1 } else if s[i] == ')' { depth -= 1 }
+                i += 1
+                if depth == 0 { break }
+            }
+            if depth != 0 { break }
+        } else {
+            out.push(Token { kind: if c == ':' || c == '/' || c == ',' || c == '@' { .Char } else { .Bad }, value: c.to_i64() })
+            i += 1
+        }
+    }
+    out.push(Token { kind: .End })
+    out
+}
+
+// Grammar.
+
+/// Not a date.
+priv struct BadDate {}
+
+@derive(Copy)
+priv struct Shift {
+    year: i64 = 0
+    month: i64 = 0
+    day: i64 = 0
+    hour: i64 = 0
+    minute: i64 = 0
+    second: i64 = 0
+    nanos: i64 = 0
+}
+
+@derive(Copy)
+priv struct Seen {
+    year: i64
+    year_digits: u64 = 0
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    nanos: i64
+    /// 24 for a 24-hour clock, 0 for am, 12 for pm.
+    meridian: i64 = 24
+    weekday: i64 = 0
+    ordinal: i64 = 0
+    zone: i64 = 0
+    local_dst: i64 = -1
+    rel: Shift = Shift {}
+    is_stamp: bool = false
+    rels: bool = false
+    dates: u64 = 0
+    days: u64 = 0
+    times: u64 = 0
+    local_zones: u64 = 0
+    dsts: u64 = 0
+    zones: u64 = 0
+}
+
+priv fn add(a: i64, b: i64) -> i64 fails { BadDate } { a.checked_add(b) catch { _ => fail BadDate {} } }
+
+priv fn mul(a: i64, b: i64) -> i64 fails { BadDate } { a.checked_mul(b) catch { _ => fail BadDate {} } }
+
+priv fn neg(a: i64) -> i64 fails { BadDate } { mul(a, -1)? }
+
+/// Fits a C `int`.
+priv fn int(a: i64) -> i64 fails { BadDate } {
+    if a < -2147483648 || a > 2147483647 { fail BadDate {} }
+    a
+}
+
+priv fn Seen.shift(mut p: Seen, r: Shift, by: i64) fails { BadDate } {
+    p.rel = Shift {
+        year: add(p.rel.year, mul(r.year, by)?)?,
+        month: add(p.rel.month, mul(r.month, by)?)?,
+        day: add(p.rel.day, mul(r.day, by)?)?,
+        hour: add(p.rel.hour, mul(r.hour, by)?)?,
+        minute: add(p.rel.minute, mul(r.minute, by)?)?,
+        second: add(p.rel.second, mul(r.second, by)?)?,
+        nanos: add(p.rel.nanos, mul(r.nanos, by)?)?,
+    }
+    p.rels = true
+}
+
+priv fn Seen.set_time(mut p: Seen, hour: i64, minute: i64, second: i64, nanos: i64, meridian: i64) {
+    p.hour = hour
+    p.minute = minute
+    p.second = second
+    p.nanos = nanos
+    p.meridian = meridian
+}
+
+/// Digits on their own: a year, a date without dashes, or a time.
+priv fn Seen.digits(mut p: Seen, t: Token) {
+    if p.dates > 0 && p.year_digits == 0 && !p.rels && (p.times > 0 || t.digits > 2) {
+        p.year = t.value
+        p.year_digits = t.digits
+    } else if t.digits > 4 {
+        p.dates += 1
+        p.day = t.value % 100
+        p.month = t.value / 100 % 100
+        p.year = t.value / 10000
+        p.year_digits = t.digits - 4
+    } else {
+        p.times += 1
+        if t.digits <= 2 { p.set_time(t.value, 0, 0, 0, 24) } else { p.set_time(t.value / 100, t.value % 100, 0, 0, 24) }
+    }
+}
+
+priv fn is_unit(k: Tok) -> bool { k is .YearUnit | .MonthUnit | .DayUnit | .HourUnit | .MinuteUnit | .SecondUnit }
+
+priv fn unit_shift(unit: Token, count: i64, nanos: i64) -> Shift fails { BadDate } {
+    match unit.kind {
+        .YearUnit => Shift { year: count },
+        .MonthUnit => Shift { month: count },
+        .DayUnit => Shift { day: mul(count, unit.value)? },
+        .HourUnit => Shift { hour: count },
+        .MinuteUnit => Shift { minute: count },
+        .SecondUnit => Shift { second: count, nanos },
+        _ => fail BadDate {},
+    }
+}
+
+priv struct Tokens {
+    list: Vec<Token>
+    at: u64 = 0
+}
+
+priv fn Tokens.peek(t: Tokens) -> Token { t.list[t.at] }
+
+priv fn Tokens.is_char(t: Tokens, c: u8) -> bool { t.peek().kind == .Char && t.peek().value == c.to_i64() }
+
+priv fn Tokens.next(mut t: Tokens) -> Token {
+    let x = t.list[t.at]
+    if x.kind != .End { t.at += 1 }
+    x
+}
+
+priv fn Tokens.want(mut t: Tokens, kind: Tok) -> Token fails { BadDate } {
+    if t.peek().kind != kind { fail BadDate {} }
+    t.next()
+}
+
+/// The rest of a zone offset after its signed number: maybe `:30`.
+priv fn zone_offset(mut t: Tokens, mut p: Seen, hours: Token) fails { BadDate } {
+    let minutes: i64 = 0
+    if t.is_char(':') {
+        let _ = t.next()
+        let extra = t.want(.Number)?.value
+        let whole = mul(hours.value, 60)?
+        minutes = add(whole, if hours.negative { neg(extra)? } else { extra })?
+    } else {
+        let hhmm = if hours.digits <= 2 { mul(hours.value, 100)? } else { hours.value }
+        minutes = add(mul(hhmm / 100, 60)?, hhmm % 100)?
+    }
+    if minutes < -1440 || minutes > 1440 { fail BadDate {} }
+    p.zone = minutes * 60
+}
+
+/// The rest of a time after `hour` and a colon.
+priv fn clock_time(mut t: Tokens, mut p: Seen, hour: i64, with_meridian: bool) fails { BadDate } {
+    let minute = t.want(.Number)?.value
+    let second: i64 = 0
+    let nanos: i64 = 0
+    if t.is_char(':') {
+        let _ = t.next()
+        let s = t.next()
+        if s.kind != .Number && s.kind != .Decimal { fail BadDate {} }
+        second = s.value
+        nanos = s.nanos
+    }
+    let meridian: i64 = 24
+    if with_meridian && t.peek().kind == .Meridian { meridian = t.next().value } else if t.peek().kind == .Signed {
+        let hours = t.next()
+        p.zones += 1
+        zone_offset(mut t, mut p, hours)?
+    }
+    p.set_time(hour, minute, second, nanos, meridian)
+}
+
+/// An item that starts with a plain number.
+priv fn number_item(mut t: Tokens, mut p: Seen, n: Token) fails { BadDate } {
+    let next = t.peek()
+    if next.kind == .Meridian {
+        p.set_time(n.value, 0, 0, 0, t.next().value)
+        p.times += 1
+    } else if t.is_char(':') {
+        let _ = t.next()
+        clock_time(mut t, mut p, n.value, true)?
+        p.times += 1
+    } else if next.kind == .Signed {
+        let second = t.next()
+        if t.peek().kind == .Signed {
+            p.year = n.value
+            p.year_digits = n.digits
+            p.month = neg(second.value)?
+            p.day = neg(t.next().value)?
+            p.dates += 1
+            if t.peek().kind != .LetterT { return }
+            let _ = t.next()
+            let hour = t.want(.Number)?.value
+            if t.is_char(':') {
+                let _ = t.next()
+                clock_time(mut t, mut p, hour, false)?
+            } else {
+                let offset = t.want(.Signed)?
+                p.zones += 1
+                zone_offset(mut t, mut p, offset)?
+                p.set_time(hour, 0, 0, 0, 24)
+            }
+            p.times += 1
+        } else if is_unit(t.peek().kind) {
+            p.digits(n)
+            p.shift(unit_shift(t.next(), second.value, 0)?, 1)?
+        } else {
+            p.zones += 1
+            zone_offset(mut t, mut p, second)?
+            p.set_time(n.value, 0, 0, 0, 24)
+            p.times += 1
+        }
+    } else if t.is_char('/') {
+        let _ = t.next()
+        let second = t.want(.Number)?
+        p.month = n.value
+        p.day = second.value
+        if t.is_char('/') {
+            let _ = t.next()
+            let third = t.want(.Number)?
+            if n.digits >= 4 {
+                p.year = n.value
+                p.year_digits = n.digits
+                p.month = second.value
+                p.day = third.value
+            } else {
+                p.year = third.value
+                p.year_digits = third.digits
+            }
+        }
+        p.dates += 1
+    } else if next.kind == .Month {
+        p.day = n.value
+        p.month = t.next().value
+        let y = t.peek()
+        if y.kind == .Signed || y.kind == .Number {
+            let _ = t.next()
+            p.year = if y.kind == .Signed { neg(y.value)? } else { y.value }
+            p.year_digits = y.digits
+        }
+        p.dates += 1
+    } else if next.kind == .Day {
+        p.ordinal = n.value
+        p.weekday = t.next().value
+        p.days += 1
+    } else if is_unit(next.kind) {
+        relative(mut t, mut p, unit_shift(t.next(), n.value, 0)?)?
+    } else {
+        p.digits(n)
+    }
+}
+
+/// Applies a relative time, turned around by `ago`.
+priv fn relative(mut t: Tokens, mut p: Seen, r: Shift) fails { BadDate } {
+    let by: i64 = if t.peek().kind == .Ago { t.next().value } else { 1 }
+    p.shift(r, by)?
+}
+
+priv fn item(mut t: Tokens, mut p: Seen) fails { BadDate } {
+    let x = t.next()
+    match x.kind {
+        .Number => number_item(mut t, mut p, x)?,
+        .Signed | .Decimal | .SignedDecimal => {
+            let unit = t.next()
+            if x.kind != .Signed && unit.kind != .SecondUnit { fail BadDate {} }
+            relative(mut t, mut p, unit_shift(unit, x.value, x.nanos)?)?
+        }
+        .Month => {
+            p.month = x.value
+            let d = t.next()
+            if d.kind == .Signed {
+                let y = t.want(.Signed)?
+                p.day = neg(d.value)?
+                p.year = neg(y.value)?
+                p.year_digits = y.digits
+            } else if d.kind == .Number {
+                p.day = d.value
+                if t.is_char(',') {
+                    let _ = t.next()
+                    let y = t.want(.Number)?
+                    p.year = y.value
+                    p.year_digits = y.digits
+                }
+            } else { fail BadDate {} }
+            p.dates += 1
+        }
+        .Day => {
+            p.ordinal = 0
+            p.weekday = x.value
+            if t.is_char(',') { let _ = t.next() }
+            p.days += 1
+        }
+        .Ordinal => {
+            let y = t.next()
+            if y.kind == .Day {
+                p.ordinal = x.value
+                p.weekday = y.value
+                p.days += 1
+            } else { relative(mut t, mut p, unit_shift(y, x.value, 0)?)? }
+        }
+        .YearUnit | .MonthUnit | .DayUnit | .HourUnit | .MinuteUnit | .SecondUnit => relative(mut t, mut p, unit_shift(x, 1, 0)?)?,
+        .DayShift => p.shift(Shift { day: x.value }, 1)?,
+        .LocalZone => {
+            p.local_dst = x.value
+            if t.peek().kind == .Dst {
+                let _ = t.next()
+                p.local_dst = 1
+                p.dsts += 1
+            }
+            p.local_zones += 1
+        }
+        .DayZone => {
+            p.zone = x.value + 3600
+            p.zones += 1
+        }
+        .Zone | .LetterT => {
+            p.zone = if x.kind == .LetterT { -25200 } else { x.value }
+            if t.peek().kind == .Signed {
+                let n = t.next()
+                if is_unit(t.peek().kind) { p.shift(unit_shift(t.next(), n.value, 0)?, 1)? } else if x.kind == .Zone {
+                    zone_offset(mut t, mut p, n)?
+                    p.zone += x.value
+                } else { fail BadDate {} }
+            } else if x.kind == .Zone && t.peek().kind == .Dst {
+                let _ = t.next()
+                p.zone += 3600
+            }
+            p.zones += 1
+        }
+        _ => fail BadDate {},
+    }
+}
+
+priv fn read_items(mut t: Tokens, mut p: Seen) fails { BadDate } {
+    if t.is_char('@') {
+        let _ = t.next()
+        let s = t.next()
+        if !(s.kind is .Number | .Signed | .Decimal | .SignedDecimal) { fail BadDate {} }
+        p.second = s.value
+        p.nanos = s.nanos
+        p.is_stamp = true
+        let _ = t.want(.End)?
+        return
+    }
+    while t.peek().kind != .End { item(mut t, mut p)? }
+}
+
+// From fields to a moment.
+
+/// Broken-down local time and where it falls.
+@derive(Copy)
+priv struct Local {
+    secs: i64
+    offset: i64
+    is_dst: bool
+    /// The clock doesn't show the time asked for: it was skipped, or has other daylight saving.
+    moved: bool
+}
+
+/// `mktime`: `wall` is local time as if it were UTC; `dst` is 0, 1 or -1 for unknown.
+priv fn make_time(zone: time.TimeZone, wall: i64, dst: i64) -> Local {
+    let pick: Option<time.ZoneInfo> = match zone.resolve_local(wall) {
+        .Unique(z) => if dst < 0 || z.is_dst == (dst == 1) { .Some(z.clone()) } else { .None },
+        .Ambiguous { earlier, later } => if dst < 0 || earlier.is_dst == (dst == 1) { .Some(earlier.clone()) } else if later.is_dst == (dst == 1) { .Some(later.clone()) } else { .None },
+        .Gap { .. } => .None,
+    }
+    if pick is .Some(z) {
+        return Local { secs: wall - z.offset_secs.to_i64(), offset: z.offset_secs.to_i64(), is_dst: z.is_dst, moved: false }
+    }
+    let use_offset: i64 = 0
+    match zone.resolve_local(wall) {
+        .Unique(z) => use_offset = z.offset_secs.to_i64(),
+        .Ambiguous { earlier, .. } => use_offset = earlier.offset_secs.to_i64(),
+        .Gap { before, .. } => use_offset = before.offset_secs.to_i64(),
+    }
+    if dst >= 0 {
+        // The nearest time that has the daylight saving asked for lends its offset.
+        for step: i64 in 1..900 {
+            let after = zone.offset_at(wall - use_offset + step * 601200)
+            let before = zone.offset_at(wall - use_offset - step * 601200)
+            if before.is_dst == (dst == 1) {
+                use_offset = before.offset_secs.to_i64()
+                break
+            }
+            if after.is_dst == (dst == 1) {
+                use_offset = after.offset_secs.to_i64()
+                break
+            }
+        }
+    }
+    let secs = wall - use_offset
+    let z = zone.offset_at(secs)
+    Local { secs, offset: z.offset_secs.to_i64(), is_dst: z.is_dst, moved: z.offset_secs.to_i64() != use_offset }
+}
+
+priv fn resolve(p: Seen, now: Local, zone: time.TimeZone) -> Stamp fails { BadDate } {
+    if p.times > 1 || p.dates > 1 || p.days > 1 || p.dsts > 1 || p.local_zones + p.zones > 1 { fail BadDate {} }
+    let year = p.year
+    if year >= 0 && p.year_digits == 2 { year += if year < 69 { 2000 } else { 1900 } }
+    // A year before 0 has a sign that belongs to the dash in front of it.
+    let _ = int(add(if year < 0 { neg(year)? } else { year }, -1900)?)?
+    if year < 0 { year = neg(year)? }
+    let month = int(p.month)?
+    let day = int(p.day)?
+    let time_of_day: i64 = 0
+    let nanos: i64 = 0
+    if p.times > 0 || (p.rels && p.dates == 0 && p.days == 0) {
+        let hour = p.hour
+        if p.meridian == 24 {
+            if hour < 0 || hour > 23 { fail BadDate {} }
+        } else {
+            if hour < 1 || hour > 12 { fail BadDate {} }
+            hour = hour % 12 + p.meridian
+        }
+        if p.minute < 0 || p.minute > 59 || p.second < 0 || p.second > 60 { fail BadDate {} }
+        // No zone in use shows a leap second.
+        if p.second == 60 { fail BadDate {} }
+        time_of_day = hour * 3600 + p.minute * 60 + p.second
+        nanos = p.nanos
+    }
+    let dst: i64 = if p.dates + p.days + p.times > 0 { -1 } else if now.is_dst { 1 } else { 0 }
+    if p.local_zones > 0 { dst = p.local_dst }
+
+    let days = days_of(year, month, day)
+    let c = civil(days)
+    if c.month != month || c.day != day { fail BadDate {} }
+    let at = make_time(zone, days * 86400 + time_of_day, dst)
+    if at.moved {
+        if p.zones == 0 { fail BadDate {} }
+        at = Local { secs: days * 86400 + time_of_day - p.zone, offset: p.zone, is_dst: false, moved: false }
+    }
+
+    if p.days > 0 && p.dates == 0 {
+        let today = weekday(days)
+        let weeks = if p.ordinal > 0 && today != p.weekday { p.ordinal - 1 } else { p.ordinal }
+        let ahead = add(mul(weeks, 7)?, (p.weekday - today + 7) % 7)?
+        days = add(days, int(add(ahead, c.day)?)? - c.day)?
+        at = make_time(zone, days * 86400 + time_of_day, -1)
+        c = civil(days)
+    }
+    if p.rel.year != 0 || p.rel.month != 0 || p.rel.day != 0 {
+        let y = int(add(c.year, p.rel.year)?)?
+        let m = int(add(c.month, p.rel.month)?)?
+        let d = int(add(c.day, p.rel.day)?)?
+        days = days_of(y, m, d)
+        at = make_time(zone, days * 86400 + time_of_day, dst)
+    }
+    let secs = at.secs
+    if p.zones > 0 { secs = add(secs, at.offset - p.zone)? }
+    let sum = add(nanos, p.rel.nanos)?
+    secs = add(secs, mul(p.rel.hour, 3600)?)?
+    secs = add(secs, mul(p.rel.minute, 60)?)?
+    secs = add(secs, p.rel.second)?
+    Stamp { secs: add(secs, std.i64.div_floor(sum, 1000000000))?, nanos: std.i64.rem_floor(sum, 1000000000) }
+}
+
+/// Takes `TZ="..."` off the front, if it is there.
+priv fn zone_prefix(s: [u8]) -> Option<(str, u64)> {
+    if !std.bytes.starts_with(s, "TZ=\"") { return .None }
+    let name: Vec<u8> = []
+    let i: u64 = 4
+    while i < s.len() {
+        if s[i] == '"' { return .Some((std.text.from_utf8_lossy(name), i + 1)) }
+        if s[i] == '\\' {
+            i += 1
+            if byte_at(s, i) != '\\' && byte_at(s, i) != '"' { return .None }
+        }
+        name.push(s[i])
+        i += 1
+    }
+    .None
+}
+
+priv fn read_date(text: [u8], now: Stamp, zone: time.TimeZone) -> Stamp fails { BadDate } {
+    let z = zone.offset_at(now.secs)
+    let local = Local { secs: now.secs, offset: z.offset_secs.to_i64(), is_dst: z.is_dst, moved: false }
+    let wall = now.secs + local.offset
+    let days = std.i64.div_floor(wall, 86400)
+    let c = civil(days)
+    let s = wall - days * 86400
+    let p = Seen { year: c.year, month: c.month, day: c.day, hour: s / 3600, minute: s / 60 % 60, second: s % 60, nanos: now.nanos }
+    // Nothing at all means midnight, like "0".
+    let list: Vec<Token> = if skip_spaces(text) == text.len() { [Token { kind: .Number, digits: 1 }, Token { kind: .End }] } else { tokenize(text, local_names(zone, now.secs)) }
+    let t = Tokens { list }
+    read_items(mut t, mut p)?
+    if p.is_stamp { return Stamp { secs: p.second, nanos: p.nanos } }
+    resolve(p, local, zone)?
+}
+
+priv fn skip_spaces(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_space(s[i]) { i += 1 }
+    i
+}
+
+/// Reads a date relative to `now`, as local time in `zone`.
+pub fn parse_date(text: [u8], now: Stamp, zone: time.TimeZone) -> Option<Stamp> needs { std.sys.Fs } {
+    let s = text[skip_spaces(text)..]
+    if zone_prefix(s) is .Some((name, end)) {
+        return (try read_date(s[end..], now, load_zone(name))).ok()
+    }
+    (try read_date(s, now, zone)).ok()
+}

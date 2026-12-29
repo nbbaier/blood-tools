@@ -1,0 +1,21 @@
+namespace recutils
+
+test "values that recutils encrypted can be read, and written the same" {
+    // recins -s secret, value "gnu", salt aside.
+    let salt: Vec<u8> = [1, 2, 3, 4]
+    for text in ["", "x", "eleven byte", "twelve bytes", "a longer value that takes more than one block"] {
+        let sealed = encrypt_value(text, "secret", salt)
+        assert is_encrypted(sealed)
+        assert decrypt_value(sealed, "secret") == .Some(std.bytes.of_str(text))
+        assert decrypt_value(sealed, "wrong") == .None
+    }
+    assert decrypt_value("encrypted-nonsense", "secret") == .None
+}
+
+test "AES agrees with the example in FIPS 197" {
+    let key: Vec<u8> = [i.to_u8() for i in 0..16]
+    let block = [0u8; 16]
+    for i in 0..16 { block[i] = (i * 17).to_u8() }
+    encrypt_block(mut block, expand_key(key))
+    assert block == [0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a]
+}

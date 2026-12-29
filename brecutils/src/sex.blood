@@ -1,0 +1,523 @@
+/// Selection expressions: what `-e` takes, and what fills the slots of recfmt.
+namespace recutils
+
+@derive(Copy, Eq)
+priv enum Op {
+    Int
+    Real
+    Text
+    Name
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Equal
+    NotEqual
+    Match
+    Less
+    LessEqual
+    More
+    MoreEqual
+    Before
+    After
+    SameTime
+    Implies
+    And
+    Or
+    Concat
+    Not
+    Count
+    Cond
+}
+
+priv struct Node {
+    op: Op
+    /// Operands, as positions in the list of nodes.
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    int: i32 = 0
+    real: f64 = 0.0
+    text: Vec<u8> = []
+    /// A field name as it is looked up: `Name_Sub` for `Name.Sub`.
+    name: str = ""
+    /// The part before the dot.
+    base: str = ""
+    index: Option<u64> = .None
+}
+
+/// Not a selection expression.
+pub struct BadSex {}
+
+/// The expression has no value for this record: text where a number should be, a division by zero.
+priv struct NoValue {}
+
+pub struct Sex {
+    priv nodes: Vec<Node>
+    priv top: u64
+    priv ignore_case: bool
+}
+
+/// What evaluation keeps from one record to the next.
+pub struct SexWork {
+    priv patterns: Vec<Pattern> = []
+    /// Per node: the value of `Name[N]`, once read.
+    priv fixed: Vec<Option<Vec<u8>>> = []
+}
+
+priv struct Pattern {
+    node: u64
+    text: Vec<u8>
+    re: Option<Re>
+}
+
+// Reading.
+
+@derive(Eq)
+priv enum SexTok {
+    /// A literal or a name, already a node.
+    Leaf(u64)
+    Infix(Op)
+    Not
+    Count
+    Question
+    Colon
+    Open
+    Close
+    End
+}
+
+priv struct SexReader {
+    toks: Vec<SexTok> = []
+    at: u64 = 0
+    nodes: Vec<Node> = []
+}
+
+/// End of the quoted text that starts at `from`: the last quote that no unescaped one comes before.
+priv fn quoted_end(s: [u8], from: u64) -> Option<u64> {
+    let end: Option<u64> = .None
+    for i in from + 1..s.len() {
+        if s[i] != s[from] { continue }
+        end = .Some(i)
+        if s[i - 1] != '\\' || i == from + 1 { break }
+    }
+    end
+}
+
+priv fn infix(s: [u8], i: u64) -> Option<(Op, u64)> {
+    let next = byte_at(s, i + 1)
+    .Some(match s[i] {
+        '+' => (Op.Add, 1),
+        '-' => (Op.Sub, 1),
+        '/' => (Op.Div, 1),
+        '%' => (Op.Mod, 1),
+        '*' => (Op.Mul, 1),
+        '~' => (Op.Match, 1),
+        '>' => if next == '>' { (Op.After, 2) } else if next == '=' { (Op.MoreEqual, 2) } else { (Op.More, 1) },
+        '<' => if next == '<' { (Op.Before, 2) } else if next == '=' { (Op.LessEqual, 2) } else { (Op.Less, 1) },
+        '=' => if next == '=' { (Op.SameTime, 2) } else if next == '>' { (Op.Implies, 2) } else { (Op.Equal, 1) },
+        '&' => if next == '&' { (Op.And, 2) } else { (Op.Concat, 1) },
+        '|' if next == '|' => (Op.Or, 2),
+        '!' if next == '=' => (Op.NotEqual, 2),
+        _ => return .None,
+    })
+}
+
+priv fn sex_name_end(s: [u8], from: u64) -> Option<u64> { if byte_at(s, from) == '%' { .None } else { name_end(s, from) } }
+
+priv fn SexReader.leaf(mut r: SexReader, move n: Node) {
+    r.toks.push(SexTok.Leaf(r.nodes.len()))
+    r.nodes.push(n)
+}
+
+priv fn SexReader.name(mut r: SexReader, s: [u8], from: u64, first_end: u64) -> u64 {
+    let end = first_end
+    let base = ascii(s[from..end])
+    let name = base.clone()
+    if byte_at(s, end) == '.' && sex_name_end(s, end + 1) is .Some(sub_end) {
+        name.push("_")
+        name.push(ascii(s[end + 1..sub_end]))
+        end = sub_end
+    }
+    let index: Option<u64> = .None
+    if byte_at(s, end) == '[' && digits_end(s, end + 1) is .Some(close) && byte_at(s, close) == ']' {
+        // A number that C can't read in base 0 leaves the subscript out, as in the original.
+        if atoi(s[end + 1..close]) is .Some(n) { if n >= 0 { index = .Some(n.to_u64()) } }
+        end = close + 1
+    }
+    r.leaf(Node { op: .Name, name, base, index })
+    end
+}
+
+priv fn SexReader.tokenize(mut r: SexReader, s: [u8]) fails { BadSex } {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if is_blank(c) {
+            i += 1
+            continue
+        }
+        // A sign right before a digit belongs to the number.
+        let digits = if c == '-' { i + 1 } else { i }
+        let whole = digits
+        while is_digit(byte_at(s, whole)) { whole += 1 }
+        if byte_at(s, whole) == '.' && is_digit(byte_at(s, whole + 1)) {
+            let end = whole + 1
+            while is_digit(byte_at(s, end)) { end += 1 }
+            r.leaf(Node { op: .Real, real: atod(s[i..end]) ?? 0.0 })
+            i = end
+        } else if int_end(s, i) is .Some(end) {
+            r.leaf(Node { op: .Int, int: atoi(s[i..end]) ?? 0 })
+            i = end
+        } else if sex_name_end(s, i) is .Some(end) {
+            i = r.name(s, i, end)
+        } else if infix(s, i) is .Some((op, len)) {
+            r.toks.push(SexTok.Infix(op))
+            i += len
+        } else if c == '\'' || c == '"' {
+            let .Some(end) = quoted_end(s, i) else { fail BadSex {} }
+            r.leaf(Node { op: .Text, text: s[i + 1..end].to_vec() })
+            i = end + 1
+        } else {
+            r.toks.push(match c {
+                '!' => SexTok.Not,
+                '#' => SexTok.Count,
+                '?' => SexTok.Question,
+                ':' => SexTok.Colon,
+                '(' => SexTok.Open,
+                ')' => SexTok.Close,
+                _ => fail BadSex {},
+            })
+            i += 1
+        }
+    }
+    r.toks.push(SexTok.End)
+}
+
+priv fn SexReader.add(mut r: SexReader, op: Op, a: u64, b: u64, c: u64) -> u64 {
+    r.nodes.push(Node { op, a, b, c })
+    r.nodes.len() - 1
+}
+
+priv fn precedence(op: Op) -> u64 {
+    match op {
+        .Implies => 2,
+        .And | .Or => 3,
+        .Equal | .NotEqual | .Less | .LessEqual | .More | .MoreEqual => 4,
+        .SameTime | .Before | .After => 5,
+        .Add | .Sub => 6,
+        .Mul | .Div | .Mod | .Match => 7,
+        _ => 8,
+    }
+}
+
+priv fn SexReader.eat(mut r: SexReader, t: SexTok) -> bool {
+    if r.toks[r.at] != t { return false }
+    r.at += 1
+    true
+}
+
+priv fn SexReader.primary(mut r: SexReader) -> u64 fails { BadSex } {
+    if r.eat(SexTok.Not) {
+        let a = r.primary()?
+        return r.add(.Not, a, 0, 0)
+    }
+    if r.eat(SexTok.Open) {
+        let a = r.expression(1)?
+        if !r.eat(SexTok.Close) { fail BadSex {} }
+        return a
+    }
+    let count = r.eat(SexTok.Count)
+    let leaf: u64 = 0
+    if r.toks[r.at] is .Leaf(n) { leaf = n } else { fail BadSex {} }
+    r.at += 1
+    if !count { return leaf }
+    if r.nodes[leaf].op != .Name { fail BadSex {} }
+    r.add(.Count, leaf, 0, 0)
+}
+
+/// Reads operators that bind at least as tightly as `least`. `a ? b : c` binds loosest.
+priv fn SexReader.expression(mut r: SexReader, least: u64) -> u64 fails { BadSex } {
+    let left = r.primary()?
+    loop {
+        if least <= 1 && r.eat(SexTok.Question) {
+            let yes = r.expression(1)?
+            if !r.eat(SexTok.Colon) { fail BadSex {} }
+            let no = r.expression(1)?
+            left = r.add(.Cond, left, yes, no)
+            continue
+        }
+        let op = Op.Int
+        if r.toks[r.at] is .Infix(o) { op = o } else { return left }
+        let p = precedence(op)
+        if p < least { return left }
+        r.at += 1
+        let right = r.expression(if op == .Implies { p } else { p + 1 })?
+        if op == .Match && (r.nodes[left].op == .Int || r.nodes[right].op == .Int) { fail BadSex {} }
+        left = r.add(op, left, right, 0)
+    }
+}
+
+pub fn Sex.compile(text: [u8], ignore_case: bool) -> Sex fails { BadSex } {
+    let r = SexReader {}
+    r.tokenize(text)?
+    let top = r.expression(1)?
+    if !r.eat(SexTok.End) { fail BadSex {} }
+    Sex { nodes: r.nodes, top, ignore_case }
+}
+
+// Evaluating.
+
+priv enum Val {
+    Int(i32)
+    Real(f64)
+    Text(Vec<u8>)
+}
+
+/// A field with several values stands for each of them in turn.
+@derive(Copy)
+priv struct Only { elem: Option<u64> = .None }
+
+priv fn truth(b: bool) -> Val { Val.Int(if b { 1 } else { 0 }) }
+
+priv fn to_int(v: Val) -> i32 fails { NoValue } {
+    match v {
+        .Int(n) => n,
+        .Real(x) => if x == 0.0 { 0 } else if std.f64.abs(x) < 1.0 { 1 } else { x.to_i32_sat() },
+        .Text(s) => {
+            if s.is_empty() { return 0 }
+            atoi(s) ?? (fail NoValue {})
+        }
+    }
+}
+
+priv fn to_real(v: Val) -> f64 fails { NoValue } {
+    match v {
+        .Int(n) => n.to_f64(),
+        .Real(x) => x,
+        .Text(s) => {
+            if s.is_empty() { return 0.0 }
+            atod(s) ?? (fail NoValue {})
+        }
+    }
+}
+
+/// Whether two operands are compared and added as reals.
+priv fn as_reals(a: Val, b: Val) -> bool {
+    let (int_a, real_a) = number_kinds(a)
+    let (int_b, real_b) = number_kinds(b)
+    if int_a { return real_b && !int_b }
+    if real_a { return real_b }
+    true
+}
+
+/// Whether a value reads as an int, and whether it reads as a real.
+priv fn number_kinds(v: Val) -> (bool, bool) {
+    match v {
+        .Int(_) => (true, true),
+        .Real(_) => (false, true),
+        .Text(s) => (atoi(s) is .Some(_), atod(s) is .Some(_)),
+    }
+}
+
+priv fn Sex.field(sex: Sex, r: Record, only: Only, name: str, nth: u64) -> Vec<u8> {
+    if only.elem is .Some(e) && r.elems[e].name == name {
+        return if nth == 0 { r.elems[e].value.clone() } else { [] }
+    }
+    if r.index_of(name, nth) is .Some(i) { r.elems[i].value.clone() } else { [] }
+}
+
+priv fn Sex.matches(sex: Sex, node: u64, text: [u8], pattern: Vec<u8>, mut work: SexWork) -> bool needs { std.sys.Stdio } {
+    let slot = work.patterns.find_index { p => p.node == node }
+    let at: u64 = work.patterns.len()
+    if slot is .Some(i) {
+        at = i
+        if work.patterns[i].text != pattern {
+            let _ = work.patterns.try_remove(i)
+            at = work.patterns.len()
+        }
+    }
+    if at == work.patterns.len() {
+        work.patterns.push(Pattern { node, text: pattern.clone(), re: (try Re.compile(pattern, sex.ignore_case)).ok() })
+    }
+    if work.patterns[at].re is .Some(re) { return re.is_match(text) }
+    std.sys.Stdio.eprintln("internal error: rec_match: error compiling regexp.")
+    false
+}
+
+priv fn date_of(v: Val) -> Stamp needs { Dates } fails { NoValue } {
+    if v is .Text(s) { return Dates.parse(s) ?? (fail NoValue {}) }
+    fail NoValue {}
+}
+
+priv fn Sex.value(sex: Sex, at: u64, r: Record, only: Only, mut work: SexWork) -> Val needs { Dates, std.sys.Stdio } fails { NoValue } {
+    let n = sex.nodes.get_view(at) ?? (fail NoValue {})
+    match n.op {
+        .Int => return Val.Int(n.int),
+        .Real => return Val.Real(n.real),
+        .Text => return Val.Text(n.text.clone()),
+        .Name => {
+            let .Some(nth) = n.index else { return Val.Text(sex.field(r, only, n.name, 0)) }
+            if work.fixed[at] is .Some(v) { return Val.Text(v.clone()) }
+            let v = sex.field(r, only, n.name, nth)
+            work.fixed[at] = .Some(v.clone())
+            return Val.Text(v)
+        }
+        .Count => {
+            let name = sex.nodes[n.a].name.clone()
+            if only.elem is .Some(e) && r.elems[e].name == name { return Val.Int(1) }
+            return Val.Int(r.count(name).to_i32())
+        }
+        _ => (),
+    }
+    let a = sex.value(n.a, r, only, mut work)?
+    if n.op == .Not { return truth(to_int(a)? == 0) }
+    let b = sex.value(n.b, r, only, mut work)?
+    match n.op {
+        .Cond => {
+            let c = sex.value(n.c, r, only, mut work)?
+            if to_int(a)? != 0 { b } else { c }
+        }
+        .Match => match (a, b) {
+            (.Text(x), .Text(y)) => truth(sex.matches(at, x, y, mut work)),
+            _ => fail NoValue {},
+        },
+        .Concat => match (a, b) {
+            (.Text(x), .Text(y)) => {
+                let out = x.clone()
+                out.push_bytes(y)
+                Val.Text(out)
+            }
+            _ => fail NoValue {},
+        },
+        .Before => {
+            let x = date_of(a)?
+            truth(x < date_of(b)?)
+        }
+        .After => {
+            let x = date_of(a)?
+            truth(x > date_of(b)?)
+        }
+        .SameTime => {
+            let x = date_of(a)?
+            truth(x == date_of(b)?)
+        }
+        .Implies => {
+            let x = to_int(a)?
+            let y = to_int(b)?
+            truth(x == 0 || y != 0)
+        }
+        .And => {
+            let x = to_int(a)?
+            let y = to_int(b)?
+            truth(x != 0 && y != 0)
+        }
+        .Or => {
+            let x = to_int(a)?
+            let y = to_int(b)?
+            truth(x != 0 || y != 0)
+        }
+        .Equal => truth(sex.equal(a, b)?),
+        .NotEqual => truth(!sex.equal(a, b)?),
+        op => arithmetic(op, a, b)?,
+    }
+}
+
+priv fn Sex.equal(sex: Sex, a: Val, b: Val) -> bool fails { NoValue } {
+    if a is .Text(x) && b is .Text(y) {
+        return if sex.ignore_case { x.len() == y.len() && same_ignoring_case(x, y) } else { x == y }
+    }
+    if as_reals(a, b) { to_real(a)? == to_real(b)? } else { to_int(a)? == to_int(b)? }
+}
+
+priv fn same_ignoring_case(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len() { if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false } }
+    true
+}
+
+priv fn arithmetic(op: Op, a: Val, b: Val) -> Val fails { NoValue } {
+    if op != .Mod && as_reals(a, b) {
+        let x = to_real(a)?
+        let y = to_real(b)?
+        return match op {
+            .Add => Val.Real(x + y),
+            .Sub => Val.Real(x - y),
+            .Mul => Val.Real(x * y),
+            .Div => Val.Real(x / y),
+            .Less => truth(x < y),
+            .LessEqual => truth(x <= y),
+            .More => truth(x > y),
+            _ => truth(x >= y),
+        }
+    }
+    let x = to_int(a)?
+    let y = to_int(b)?
+    match op {
+        .Add => Val.Int(x.wrapping_add(y)),
+        .Sub => Val.Int(x.wrapping_sub(y)),
+        .Mul => Val.Int(x.wrapping_mul(y)),
+        .Div | .Mod => {
+            if y == 0 { fail NoValue {} }
+            if y == -1 { return Val.Int(if op == .Div { 0i32.wrapping_sub(x) } else { 0 }) }
+            Val.Int(if op == .Div { x / y } else { x % y })
+        }
+        .Less => truth(x < y),
+        .LessEqual => truth(x <= y),
+        .More => truth(x > y),
+        _ => truth(x >= y),
+    }
+}
+
+priv fn SexWork.reset(mut work: SexWork, sex: Sex) {
+    work.fixed.clear()
+    for _ in 0..sex.nodes.len() { work.fixed.push(.None) }
+}
+
+/// The value as text, or `.None` if it has none.
+pub fn Sex.eval_text(sex: Sex, r: Record, mut work: SexWork) -> Option<Vec<u8>> needs { Dates, std.sys.Stdio } {
+    work.reset(sex)
+    match (try sex.value(sex.top, r, Only {}, mut work)).ok() {
+        .None => .None,
+        .Some(v) => match v {
+            .Int(n) => .Some(std.bytes.of_str("$n")),
+            .Real(x) => .Some(std.bytes.of_str(fmt_f(x, 6))),
+            .Text(s) => .Some(s.clone()),
+        },
+    }
+}
+
+/// Whether the record is selected, or `.None` if the expression ended without a value.
+pub fn Sex.eval(sex: Sex, r: Record, mut work: SexWork) -> Option<bool> needs { Dates, std.sys.Stdio } {
+    work.reset(sex)
+    let last = sex.holds(r, Only {}, mut work)
+    if last == .Some(true) { return last }
+    for i in 0..r.elems.len() {
+        if !r.elems[i].is_field() { continue }
+        let name: view str = r.elems[i].name
+        let n = r.count(name)
+        if n < 2 || r.index_of(name, 0) != .Some(i) || !sex.uses(name, n) { continue }
+        for j in 0..n {
+            last = sex.holds(r, Only { elem: r.index_of(name, j) }, mut work)
+            if last == .Some(true) { return last }
+        }
+    }
+    last
+}
+
+priv fn Sex.holds(sex: Sex, r: Record, only: Only, mut work: SexWork) -> Option<bool> needs { Dates, std.sys.Stdio } {
+    match (try sex.value(sex.top, r, only, mut work)).ok() {
+        .None => .None,
+        .Some(v) => .Some(if v is .Int(n) { n != 0 } else { false }),
+    }
+}
+
+/// Whether trying each of `n` fields called `name` can make a difference.
+priv fn Sex.uses(sex: Sex, name: str, n: u64) -> bool {
+    let used = false
+    for x in sex.nodes {
+        if x.op == .Count && sex.nodes[x.a].base == name { return false }
+        if x.op == .Name && x.base == name && (x.index ?? 0) < n { used = true }
+    }
+    used
+}

@@ -1,0 +1,190 @@
+/// Reads rec text. Accepts and rejects what GNU's parser does, with its messages.
+namespace recutils
+
+/// Where reading stopped, and what was expected there.
+pub struct ParseError {
+    pub line: u64
+    pub what: str
+}
+
+/// A place in the text being read.
+priv struct Cursor {
+    at: u64 = 0
+    line: u64 = 1
+    /// Something tried to read past the end.
+    eof: bool = false
+    error: str = ""
+}
+
+priv const BAD_NAME: str = "expected a field name"
+priv const BAD_FIELD: str = "expected a field"
+priv const BAD_RECORD: str = "expected a record"
+
+priv fn offset_of(c: Cursor) -> i64 { if c.at == 0 { 0 } else { c.at.to_i64() + 1 } }
+
+priv fn take_char(src: [u8], mut c: Cursor) -> Option<u8> {
+    if c.at >= src.len() {
+        c.eof = true
+        return .None
+    }
+    let b = src[c.at]
+    c.at += 1
+    if b == '\n' { c.line += 1 }
+    .Some(b)
+}
+
+/// Reads `Name:` and the blank after it.
+priv fn take_name(src: [u8], mut c: Cursor) -> Option<str> {
+    let start = c.at
+    let .Some(first) = take_char(src, mut c) else { return .None }
+    if !is_letter(first) && first != '%' {
+        c.error = BAD_NAME
+        return .None
+    }
+    while c.at < src.len() && is_word(src[c.at]) { c.at += 1 }
+    let end = c.at
+    if take_char(src, mut c) != .Some(':') {
+        c.error = BAD_NAME
+        return .None
+    }
+    if c.at >= src.len() { c.eof = true } else if src[c.at] == ' ' || src[c.at] == '\t' { c.at += 1 }
+    .Some(ascii(src[start..end]))
+}
+
+/// Reads a value up to the end of its last line. `\` at the end of a line joins the next one to it;
+/// a line that starts with `+` continues the value.
+priv fn take_value(src: [u8], mut c: Cursor) -> Option<Vec<u8>> {
+    if c.eof { return .None }
+    let out: Vec<u8> = []
+    loop {
+        let stop = std.bytes.find_byte2(src, c.at, src.len(), '\n', '\\')
+        out.push_bytes(src[c.at..stop])
+        c.at = stop
+        let .Some(b) = take_char(src, mut c) else { return .Some(out) }
+        if c.at >= src.len() {
+            c.eof = true
+            return if b == '\n' { .Some(out) } else { .None }
+        }
+        if b == '\\' {
+            if src[c.at] == '\n' {
+                c.at += 1
+                c.line += 1
+            } else { out.push('\\') }
+            continue
+        }
+        if src[c.at] != '+' { return .Some(out) }
+        out.push('\n')
+        c.at += 1
+        if c.at >= src.len() {
+            c.eof = true
+            return .None
+        }
+        if src[c.at] == ' ' { c.at += 1 }
+    }
+}
+
+/// Reads lines that start with `#` as one comment.
+priv fn take_comment(src: [u8], mut c: Cursor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.at += 1
+    loop {
+        let stop = std.bytes.find_byte(src, c.at, src.len(), '\n')
+        out.push_bytes(src[c.at..stop])
+        c.at = stop
+        if take_char(src, mut c) is .None { break }
+        if c.at >= src.len() {
+            c.eof = true
+            break
+        }
+        if src[c.at] != '#' { break }
+        out.push('\n')
+        c.at += 1
+    }
+    out
+}
+
+priv fn take_field(src: [u8], mut c: Cursor) -> Option<Elem> {
+    let line = c.line.to_i64()
+    let offset = offset_of(c)
+    let .Some(name) = take_name(src, mut c) else { return .None }
+    let .Some(value) = take_value(src, mut c) else { return .None }
+    .Some(Elem { name, value, line, offset })
+}
+
+priv fn take_record(src: [u8], mut c: Cursor, source: str) -> Option<Record> {
+    let r = Record { source: source.clone(), line: c.line.to_i64(), offset: offset_of(c) }
+    let .Some(first) = take_field(src, mut c) else {
+        c.error = BAD_FIELD
+        return .None
+    }
+    r.elems.push(first)
+    while c.at < src.len() {
+        let b = src[c.at]
+        if b == '#' {
+            r.elems.push(Elem { name: "", value: take_comment(src, mut c) })
+        } else if b == '\n' {
+            c.at += 1
+            c.line += 1
+            return .Some(r)
+        } else if b == ' ' || b == '\t' {
+            while c.at < src.len() && (src[c.at] == ' ' || src[c.at] == '\t') { c.at += 1 }
+            let next = take_char(src, mut c)
+            if next is .None || next == .Some('\n') { return .Some(r) }
+            c.error = BAD_FIELD
+            return .None
+        } else if take_field(src, mut c) is .Some(f) {
+            r.elems.push(f)
+        } else {
+            c.error = BAD_FIELD
+            return .None
+        }
+    }
+    c.eof = true
+    .Some(r)
+}
+
+/// Reads every record set in `src`. `source` names it in messages.
+pub fn parse_db(src: [u8], source: str) -> Db fails { ParseError } {
+    let c = Cursor {}
+    let db = Db {}
+    let set = Rset {}
+    let descriptor: Option<Record> = .None
+    loop {
+        while c.at < src.len() && is_blank(src[c.at]) {
+            if src[c.at] == '\n' { c.line += 1 }
+            c.at += 1
+        }
+        if c.at >= src.len() { break }
+        if src[c.at] == '#' {
+            set.items.push(Item { is_record: false, note: take_comment(src, mut c) })
+            continue
+        }
+        let .Some(r) = take_record(src, mut c, source) else { fail ParseError { line: c.line, what: BAD_RECORD } }
+        if !r.has("%rec") {
+            set.items.push(Item.of(move r))
+            continue
+        }
+        if descriptor is .None && set.num_records() == 0 {
+            set.descriptor_pos = set.items.len()
+        } else {
+            finish_set(mut db, move set, move descriptor)
+            set = Rset {}
+        }
+        descriptor = .Some(r)
+    }
+    finish_set(mut db, move set, move descriptor)
+    db
+}
+
+/// Text that holds only comments makes no record set.
+priv fn finish_set(mut db: Db, move set: Rset, move descriptor: Option<Record>) {
+    if descriptor is .None && set.num_records() == 0 { return }
+    set.set_descriptor(move descriptor)
+    db.sets.push(set)
+}
+
+/// Reads one record, as `-r` options give it. What follows it is ignored.
+pub fn parse_record(src: [u8]) -> Option<Record> {
+    let c = Cursor {}
+    take_record(src, mut c, "dummy")
+}

@@ -1,0 +1,240 @@
+/// Small readers over bytes: C's number parsing, and the few fixed patterns rec files use.
+namespace recutils
+
+pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+pub fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' }
+
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// `isspace` in the C locale.
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The byte at `i`, or 0 past the end, the way C sees a string.
+pub fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+pub fn skip_blanks(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_blank(s[i]) { i += 1 }
+    i
+}
+
+/// ASCII bytes as text; the callers have checked them.
+pub fn ascii(s: [u8]) -> str { std.text.from_utf8_lossy(s) }
+
+/// End of the field name (`[a-zA-Z%][a-zA-Z0-9_]*`) that starts at `from`, if one does.
+pub fn name_end(s: [u8], from: u64) -> Option<u64> {
+    let c = byte_at(s, from)
+    if !is_letter(c) && c != '%' { return .None }
+    let i = from + 1
+    while i < s.len() && is_word(s[i]) { i += 1 }
+    .Some(i)
+}
+
+/// End of the type name (`[a-zA-Z][a-zA-Z0-9_-]*`) that starts at `from`, if one does.
+pub fn type_name_end(s: [u8], from: u64) -> Option<u64> {
+    if !is_letter(byte_at(s, from)) { return .None }
+    let i = from + 1
+    while i < s.len() && (is_word(s[i]) || s[i] == '-') { i += 1 }
+    .Some(i)
+}
+
+pub fn is_field_name(s: [u8]) -> bool { if name_end(s, 0) is .Some(e) { e == s.len() } else { false } }
+
+/// Accepts `Name` and `Name:`, the way options that take a field name do.
+pub fn field_name_arg(s: [u8]) -> Option<str> {
+    let end = if s.len() > 0 && s[s.len() - 1] == ':' { s.len() - 1 } else { s.len() }
+    if is_field_name(s[0..end]) { .Some(ascii(s[0..end])) } else { .None }
+}
+
+/// Turns characters that a field name can't have into `_`.
+pub fn normalise_name(s: [u8]) -> Option<str> {
+    let out: Vec<u8> = []
+    for c in s { out.push(if is_word(c) || c == '-' || c == '%' { c } else { '_' }) }
+    if is_field_name(out.view_of()) { .Some(ascii(out.view_of())) } else { .None }
+}
+
+/// End of `-?(0x[0-9a-fA-F]+|[0-9]+)` at `from`, if it matches there.
+pub fn int_end(s: [u8], from: u64) -> Option<u64> {
+    let i = if byte_at(s, from) == '-' { from + 1 } else { from }
+    if byte_at(s, i) == '0' && byte_at(s, i + 1) == 'x' && is_hex(byte_at(s, i + 2)) {
+        i += 2
+        while i < s.len() && is_hex(s[i]) { i += 1 }
+        return .Some(i)
+    }
+    let start = i
+    while i < s.len() && is_digit(s[i]) { i += 1 }
+    if i == start { .None } else { .Some(i) }
+}
+
+/// Whether `s` is blanks, then something that ends where `end` says, then blanks.
+priv fn is_padded(s: [u8], end: Option<u64>) -> bool {
+    if end is .Some(e) { skip_blanks(s, e) == s.len() } else { false }
+}
+
+pub fn is_int_value(s: [u8]) -> bool { is_padded(s, int_end(s, skip_blanks(s, 0))) }
+
+/// What `strtol` reads: the value, held to 64 bits, and where it stopped.
+priv fn strtol(s: [u8], base: u64) -> (i64, u64) {
+    let i: u64 = 0
+    while i < s.len() && is_space(s[i]) { i += 1 }
+    let neg = byte_at(s, i) == '-'
+    if neg || byte_at(s, i) == '+' { i += 1 }
+    let radix = base
+    if base == 0 {
+        radix = 10
+        if byte_at(s, i) == '0' {
+            radix = 8
+            if (byte_at(s, i + 1) | 32) == 'x' && is_hex(byte_at(s, i + 2)) {
+                radix = 16
+                i += 2
+            }
+        }
+    }
+    let start = i
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let n: u64 = 0
+    let over = false
+    while i < s.len() {
+        let c = s[i]
+        let d: u64 = if is_digit(c) { (c - '0').to_u64() } else if is_letter(c) { ((c | 32) - 'a').to_u64() + 10 } else { 99 }
+        if d >= radix { break }
+        if n > (limit - d) / radix { over = true } else { n = n * radix + d }
+        i += 1
+    }
+    if i == start { return (0, 0) }
+    if over { n = limit }
+    let value = if !neg { n.to_i64() } else if n == limit { std.i64.MIN } else { 0 - n.to_i64() }
+    (value, i)
+}
+
+/// A whole string as a C `int`: decimal, `0x` or octal, cut to 32 bits like the original.
+pub fn atoi(s: [u8]) -> Option<i32> {
+    let (n, end) = strtol(s, 0)
+    if s.len() > 0 && end == s.len() { .Some(n.to_i32()) } else { .None }
+}
+
+/// Like [[atoi]] in base 10, as `%auto` counters use it. Empty counts as 0.
+pub fn atoi_decimal(s: [u8]) -> Option<i32> {
+    let (n, end) = strtol(s, 10)
+    if end != s.len() || n == std.i64.MAX || n == std.i64.MIN { .None } else { .Some(n.to_i32()) }
+}
+
+/// Reads the number at `from` the way sizes, ranges and subscripts do, and returns where it ends.
+pub fn parse_int(s: [u8], from: u64) -> Option<(i32, u64)> {
+    let i = from
+    if byte_at(s, i) == '-' { i += 1 }
+    while i < s.len() && (is_hex(s[i]) || (s[i] | 32) == 'x') { i += 1 }
+    if atoi(s[from..i]) is .Some(n) { .Some((n, i)) } else { .None }
+}
+
+priv fn hex_float(s: [u8]) -> Option<f64> {
+    let value: f64 = 0.0
+    let scale: i64 = 0
+    let digits = false
+    let dot = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '.' && !dot { dot = true } else if is_hex(s[i]) {
+            let c = s[i]
+            let d = if is_digit(c) { c - '0' } else { (c | 32) - 'a' + 10 }
+            value = value * 16.0 + d.to_f64()
+            digits = true
+            if dot { scale -= 4 }
+        } else { break }
+        i += 1
+    }
+    if !digits { return .None }
+    if i < s.len() {
+        if (s[i] | 32) != 'p' { return .None }
+        let (e, end) = strtol(s[i + 1..], 10)
+        if end == 0 || end != s.len() - i - 1 || is_space(s[i + 1]) { return .None }
+        scale += std.num.clamp(e, -100000, 100000)
+    }
+    .Some(value * std.f64.pow(2.0, scale.to_f64()))
+}
+
+/// A whole string as a C `double`.
+pub fn atod(s: [u8]) -> Option<f64> {
+    let i: u64 = 0
+    while i < s.len() && is_space(s[i]) { i += 1 }
+    let neg = byte_at(s, i) == '-'
+    if neg || byte_at(s, i) == '+' { i += 1 }
+    let rest = s[i..]
+    if rest.len() == 0 { return .None }
+    let value: Option<f64> = if byte_at(rest, 0) == '0' && (byte_at(rest, 1) | 32) == 'x' {
+        hex_float(rest[2..])
+    } else if is_digit(rest[0]) || rest[0] == '.' {
+        decimal(rest)
+    } else {
+        let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(rest))
+        if word == "inf" || word == "infinity" { .Some(std.f64.from_bits(0x7ff0000000000000)) } else if word == "nan" { .Some(std.f64.from_bits(0x7ff8000000000000)) } else { .None }
+    }
+    let .Some(x) = value else { return .None }
+    .Some(if neg { -x } else { x })
+}
+
+priv fn decimal(s: [u8]) -> Option<f64> {
+    let i: u64 = 0
+    let digits: u64 = 0
+    while i < s.len() && is_digit(s[i]) { i += 1; digits += 1 }
+    if byte_at(s, i) == '.' {
+        i += 1
+        while i < s.len() && is_digit(s[i]) { i += 1; digits += 1 }
+    }
+    if digits == 0 { return .None }
+    let mantissa = i
+    if i < s.len() {
+        if (s[i] | 32) != 'e' { return .None }
+        i += 1
+        if byte_at(s, i) == '-' || byte_at(s, i) == '+' { i += 1 }
+        let start = i
+        while i < s.len() && is_digit(s[i]) { i += 1 }
+        if i == start || i != s.len() { return .None }
+    }
+    // A form that the standard parser takes: a digit on both sides of the point.
+    let text = "0"
+    text.push(ascii(s[0..mantissa]))
+    text.push(if std.bytes.find_byte_opt(s[0..mantissa], '.') is .Some(_) { "0" } else { "" })
+    text.push(ascii(s[mantissa..]))
+    (try std.num.parse_f64(text)).ok()
+}
+
+/// `printf("%g")`.
+pub fn fmt_g(x: f64) -> str {
+    if x == 0.0 || !std.f64.is_finite(x) { return fmt_f(x, 0) }
+    let sci = std.text.fmt_f64_sci(x, 5)
+    let cut = sci.find("e") ?? sci.len()
+    let exp_at = if sci.byte(cut + 1) == '+' { cut + 2 } else { cut + 1 }
+    let exp: i64 = std.num.parse_i64(sci[exp_at..]) ?? 0
+    if exp < -4 || exp >= 6 {
+        let digits: str = sci[0..cut].clone()
+        let out = trim_zeros(digits)
+        out.push(if exp < 0 { "e-" } else { "e+" })
+        let n = if exp < 0 { 0 - exp } else { exp }
+        if n < 10 { out.push("0") }
+        out.push_i64(n)
+        return out
+    }
+    trim_zeros(fmt_f(x, (5 - exp).to_u64()))
+}
+
+priv fn trim_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    let kept: view str = s[0..n]
+    kept.to_owned()
+}
+
+/// `printf("%.*f")`.
+pub fn fmt_f(x: f64, decimals: u64) -> str {
+    if std.f64.is_nan(x) { return if (x.to_bits() >> 63) == 1 { "-nan" } else { "nan" } }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}

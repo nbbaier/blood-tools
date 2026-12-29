@@ -1,0 +1,362 @@
+/// What the tools share: options, messages, reading and writing files.
+namespace recutils
+
+/// Ends the program. What there was to say has been said.
+pub struct Stop { code: u8 }
+
+/// An option that a tool takes.
+pub struct Flag {
+    /// Without the dashes.
+    pub long: str
+    /// One letter, or empty.
+    pub short: str = ""
+    pub takes_value: bool = false
+}
+
+/// An option that was given, under its long name.
+pub struct Given {
+    pub flag: str
+    pub value: Vec<u8> = []
+    /// What is wrong with it, if anything is.
+    pub problem: str = ""
+}
+
+pub struct Args {
+    /// The tool's name in messages.
+    pub tool: str
+    pub options: Vec<Given> = []
+    pub files: Vec<Vec<u8>> = []
+}
+
+pub const SELECTION_FLAGS: [(str, str, bool); 6] = [
+    ("type", "t", true), ("expression", "e", true), ("quick", "q", true), ("number", "n", true),
+    ("case-insensitive", "i", false), ("random", "m", true),
+]
+
+/// The flags of a tool: its own, `--help` and `--version`, and on request those that select records.
+pub fn flags_of(own: Vec<(str, str, bool)>, selection: bool) -> Vec<Flag> {
+    let out: Vec<Flag> = [Flag { long: "help" }, Flag { long: "version" }]
+    if selection { for (long, short, takes_value) in SELECTION_FLAGS { out.push(Flag { long: long.clone(), short: short.clone(), takes_value }) } }
+    for (long, short, takes_value) in own { out.push(Flag { long: long.clone(), short: short.clone(), takes_value }) }
+    out
+}
+
+/// A long option by its name or an unmistakable start of it, or what is wrong with it.
+priv fn find_long(flags: Vec<Flag>, name: str) -> (Option<u64>, str) {
+    if flags.find_index({ f => f.long == name }) is .Some(i) { return (.Some(i), "") }
+    let hits: Vec<u64> = []
+    for i in 0..flags.len() { if flags[i].long.starts_with(name) { hits.push(i) } }
+    if hits.len() == 1 { return (.Some(hits[0]), "") }
+    if hits.len() == 0 { return (.None, "unrecognized option '--$name'") }
+    let text = "option '--$name' is ambiguous; possibilities:"
+    for i in hits { text.push(" '--${flags[i].long}'") }
+    (.None, text)
+}
+
+/// Reads a command line the way `getopt_long` does. A mistake ends it, as the last of `options`:
+/// the options before it have their say first.
+pub fn read_args(tool: str, argv: Vec<Vec<u8>>, flags: Vec<Flag>) -> Args {
+    let out = Args { tool: tool.clone() }
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg.len() < 2 || arg[0] != '-' {
+            out.files.push(arg)
+            continue
+        }
+        if arg[1] == '-' {
+            if arg.len() == 2 {
+                while i < argv.len() {
+                    out.files.push(argv[i].clone())
+                    i += 1
+                }
+                break
+            }
+            let eq = std.bytes.find_byte(arg, 2, arg.len(), '=')
+            let name = ascii(arg[2..eq])
+            let (found, problem) = find_long(flags, name)
+            let .Some(f) = found else {
+                out.options.push(Given { flag: "", problem })
+                break
+            }
+            let long = flags[f].long.clone()
+            if !flags[f].takes_value {
+                if eq < arg.len() {
+                    out.options.push(Given { flag: "", problem: "option '--$long' doesn't allow an argument" })
+                    break
+                }
+                out.options.push(Given { flag: long })
+            } else if eq < arg.len() {
+                out.options.push(Given { flag: long, value: arg[eq + 1..].to_vec() })
+            } else if i < argv.len() {
+                out.options.push(Given { flag: long, value: argv[i].clone() })
+                i += 1
+            } else {
+                out.options.push(Given { flag: "", problem: "option '--$long' requires an argument" })
+                break
+            }
+            continue
+        }
+        let at: u64 = 1
+        while at < arg.len() {
+            let letter = std.text.from_utf8_lossy(arg[at..at + 1])
+            at += 1
+            let .Some(f) = flags.find_index({ f => f.short == letter }) else {
+                out.options.push(Given { flag: "", problem: "invalid option -- '$letter'" })
+                return out
+            }
+            let long = flags[f].long.clone()
+            if !flags[f].takes_value {
+                out.options.push(Given { flag: long })
+                continue
+            }
+            if at < arg.len() {
+                out.options.push(Given { flag: long, value: arg[at..].to_vec() })
+            } else if i < argv.len() {
+                out.options.push(Given { flag: long, value: argv[i].clone() })
+                i += 1
+            } else {
+                out.options.push(Given { flag: "", problem: "option requires an argument -- '$letter'" })
+                return out
+            }
+            break
+        }
+    }
+    out
+}
+
+pub fn complain(tool: str, what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$tool: error: $what") }
+
+/// Says what is wrong, and returns the failure to end with.
+pub fn fatal(tool: str, what: str) -> Stop needs { std.sys.Stdio } {
+    complain(tool, what)
+    Stop { code: 1 }
+}
+
+pub fn print(bytes: [u8]) needs { std.sys.Stdio } fails { Stop } {
+    // A closed pipe (`recsel … | head`) is not worth an error.
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes) ?? (fail Stop { code: 1 })
+}
+
+pub const VERSION: str = "0.1.0"
+
+priv fn version_text(tool: str) -> str {
+    let out = "$tool (recutils-blood) $VERSION, after GNU recutils 1.9\n\n"
+    out.push("Copyright (C) 2010-2020 Jose E. Marchesi (GNU recutils).\n")
+    out.push("License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>.\n")
+    out.push("This is free software: you are free to change and redistribute it.\n")
+    out.push("There is NO WARRANTY, to the extent permitted by law.\n")
+    out
+}
+
+/// Deals with `--help`, `--version` and mistakes, which every tool has.
+pub fn common_option(tool: str, o: Given) needs { std.sys.Stdio } fails { Stop } {
+    if o.problem.len() > 0 {
+        std.sys.Stdio.eprintln("$tool: ${o.problem}")
+        fail Stop { code: 1 }
+    }
+    if o.flag == "help" {
+        print(help_text(tool))?
+        fail Stop { code: 0 }
+    }
+    if o.flag == "version" {
+        print(version_text(tool))?
+        fail Stop { code: 0 }
+    }
+}
+
+/// The one file that some tools take, or `.None` for standard input.
+pub fn single_file(args: Args) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { Stop } {
+    if args.files.len() > 1 {
+        print(help_text(args.tool))?
+        fail Stop { code: 1 }
+    }
+    if args.files.len() == 1 { .Some(args.files[0].clone()) } else { .None }
+}
+
+/// The options that select records, as they are given one after another.
+pub struct Picker {
+    pub type_name: Option<str> = .None
+    pub sel: Selection = Selection {}
+    /// The text of `-e`.
+    pub expression: Option<Vec<u8>> = .None
+}
+
+/// `1,3-5`
+priv fn parse_numbers(s: [u8]) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    loop {
+        let .Some((from, end)) = take_number(s, at) else { return .None }
+        let to = from
+        if byte_at(s, end) == '-' {
+            let .Some((n, stop)) = take_number(s, end + 1) else { return .None }
+            to = n
+            end = stop
+        }
+        out.push((from, to))
+        if end == s.len() { return .Some(out) }
+        if s[end] != ',' { return .None }
+        at = end + 1
+    }
+}
+
+priv fn take_number(s: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    let n: u64 = 0
+    while is_digit(byte_at(s, i)) {
+        n = if n > 900000000000000000 { 9223372036854775807 } else { n * 10 + (s[i] - '0').to_u64() }
+        i += 1
+    }
+    if i == from { .None } else { .Some((n, i)) }
+}
+
+/// Takes in one option. Returns whether it was one that selects records.
+pub fn Picker.option(mut p: Picker, tool: str, o: Given) -> bool needs { std.sys.Stdio } fails { Stop } {
+    let by_number = p.sel.numbers.len() > 0
+    let by_expression = p.sel.sex is .Some(_)
+    let by_text = p.sel.quick is .Some(_)
+    match o.flag {
+        "type" => {
+            if field_name_arg(o.value) is .None { fail fatal(tool, "invalid record type ${std.text.from_utf8_lossy(o.value)}") }
+            p.type_name = .Some(ascii(o.value))
+        }
+        "expression" => {
+            if by_number { fail fatal(tool, "cannot specify -e and also -n") }
+            if by_text { fail fatal(tool, "cannot specify -e and also -q") }
+            p.sel.sex = .Some(try { Sex.compile(o.value, p.sel.ignore_case)? } catch { BadSex {} => fail fatal(tool, "invalid selection expression") })
+            p.expression = .Some(o.value.clone())
+        }
+        "number" => {
+            if by_expression { fail fatal(tool, "cannot specify -n and also -e") }
+            if by_text { fail fatal(tool, "cannot specify -n and also -q") }
+            if by_number { fail fatal(tool, "please specify just one -n") }
+            p.sel.numbers = parse_numbers(o.value) ?? (fail fatal(tool, "invalid list of indexes in -n"))
+        }
+        "random" => {
+            if by_expression { fail fatal(tool, "cannot specify -m and also -e") }
+            if by_text { fail fatal(tool, "cannot specify -m and also -q") }
+            if by_number { fail fatal(tool, "cannot specify -m and also -n") }
+            if p.sel.random > 0 { fail fatal(tool, "please specify just one -m") }
+            let n = atoi(o.value) ?? -1
+            if n < 0 { fail fatal(tool, "invalid number in -m") }
+            p.sel.random = n.to_u64()
+        }
+        "quick" => {
+            if by_expression { fail fatal(tool, "cannot specify -q and also -e") }
+            if by_number { fail fatal(tool, "cannot specify -q and also -n") }
+            p.sel.quick = .Some(o.value.clone())
+        }
+        "case-insensitive" => p.sel.ignore_case = true,
+        _ => return false,
+    }
+    true
+}
+
+/// A list of fields given to a sort or group option.
+pub fn sort_list(tool: str, text: Vec<u8>, problem: str) -> Vec<FexElem> needs { std.sys.Stdio } fails { Stop } {
+    try { parse_fex(text, .Csv)? } catch { BadFex {} => fail fatal(tool, problem) }
+}
+
+pub fn display(path: Option<Vec<u8>>) -> str { if path is .Some(p) { std.text.from_utf8_lossy(p) } else { "stdin" } }
+
+priv const NO_LIMIT: u64 = 1 << 40
+
+/// All of a file, or of standard input.
+pub fn read_source(path: Option<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path is .Some(p) { return std.sys.Fs.read_os(std.path.OsPath.from_bytes(p))? }
+    std.sys.Stdio.read_all_bytes(NO_LIMIT)?.into_vec()
+}
+
+/// Why a file gave no database.
+pub enum LoadError {
+    /// It can't be read. Nothing has been said about it yet.
+    Unreadable
+    /// It is no rec file, and the user has been told where.
+    Malformed
+}
+
+/// Reads a rec file, or standard input.
+pub fn load(path: Option<Vec<u8>>) -> Db needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
+    let name = display(path)
+    let text = read_source(path) ?? (fail LoadError.Unreadable)
+    try { parse_db(text, name)? } catch {
+        ParseError { line, what } => {
+            std.sys.Stdio.eprintln("$name: $line: error: $what")
+            fail LoadError.Malformed
+        }
+    }
+}
+
+/// Like [[load]], for the tools that have to have their file.
+pub fn load_or_stop(tool: str, path: Option<Vec<u8>>) -> Db needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    try { load(path)? } catch {
+        LoadError.Unreadable => fail fatal(tool, "cannot read file ${display(path)}"),
+        LoadError.Malformed => fail Stop { code: 1 },
+    }
+}
+
+/// Reads all the files into one database, or standard input if there are none.
+pub fn load_all(args: Args) -> Db needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if args.files.len() == 0 { return load_or_stop(args.tool, .None)? }
+    let db = Db {}
+    for path in args.files {
+        let more = load_or_stop(args.tool, .Some(path.clone()))?
+        for set in move more.sets {
+            let name = set.type_name()
+            let .Some(at) = db.find(name) else {
+                db.sets.push(set)
+                continue
+            }
+            if name is .Some(n) { fail fatal(args.tool, "duplicated record set '$n' from ${display(.Some(path.clone()))}.") }
+            for it in move set.items { db.sets[at].items.push(it) }
+        }
+    }
+    db
+}
+
+/// Writes the database back to its file, or to standard output.
+pub fn save(tool: str, db: Db, path: Option<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let out: Vec<u8> = []
+    write_db(mut out, db, Style {})
+    let .Some(p) = path else { return print(out)? }
+    // Written in place, as the original does: links, owner and mode stay as they are.
+    let old = std.sys.Fs.read_os(std.path.OsPath.from_bytes(p)) ?? []
+    try { std.sys.Fs.write_os(std.path.OsPath.from_bytes(p), out)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = (try std.sys.Fs.write_os(std.path.OsPath.from_bytes(p), old)).ok()
+            fail fatal(tool, "cannot write file ${display(path)}: $kind")
+        }
+    }
+}
+
+pub fn check_writable(tool: str, path: Option<Vec<u8>>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let .Some(p) = path else { return }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(p), .WriteOnly) ?? (fail fatal(tool, "file ${display(path)} is not writable."))
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Stops if the database breaks its own rules.
+pub fn check_or_stop(tool: str, mut db: Db, verbose: bool, external: bool) needs { Dates, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let rep = db.check(external)
+    if rep.errors == 0 { return }
+    if verbose {
+        let _ = (try std.sys.Stdio.write_err_bytes(rep.text)).ok()
+    } else {
+        complain(tool, "operation aborted due to integrity failures.")
+        complain(tool, "use --verbose to get a detailed report.")
+    }
+    fail fatal(tool, "use --force to skip the integrity check.")
+}
+
+/// Asks for a password, twice if a mistake would lock data away.
+pub fn ask_password(tool: str, twice: bool) -> Option<Vec<u8>> needs { std.sys.Tty, std.sys.Stdio } fails { Stop } {
+    let first = std.sys.Tty.prompt_no_echo("Password: ", 4096) ?? (return .None)
+    let word = first.into_vec()
+    if twice {
+        let again = std.sys.Tty.prompt_no_echo("Password again: ", 4096) ?? (return .None)
+        if again.into_vec() != word { fail fatal(tool, "the provided passwords don't match.") }
+    }
+    if word.len() == 0 { .None } else { .Some(word) }
+}

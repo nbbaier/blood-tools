@@ -1,0 +1,348 @@
+/// The integrity check: whether records keep to what their descriptor says.
+namespace recutils
+
+/// The complaints so far, a line for each.
+pub struct Report {
+    pub text: Vec<u8> = []
+    pub errors: u64 = 0
+}
+
+/// Adds `where: error: what`, with `value` and then `rest` after it.
+priv fn Report.add(mut rep: Report, place: str, what: str, value: [u8], rest: str) {
+    rep.text.push_str(place)
+    rep.text.push_str(": error: ")
+    rep.text.push_str(what)
+    rep.text.push_bytes(value)
+    rep.text.push_str(rest)
+    rep.text.push('\n')
+    rep.errors += 1
+}
+
+priv fn Record.place(r: Record) -> str { "${r.source}:${r.line}" }
+
+/// Fields given one by one on a command line have no place.
+priv fn Elem.place(e: Elem, r: Record) -> str {
+    if e.line < 0 { return "(NULL):" }
+    let source = if e.mark { r.other_source.clone() } else { r.source.clone() }
+    "$source:${e.line}"
+}
+
+/// Every field name in the descriptor's lists called `list`.
+priv fn listed(d: Record, list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in d.elems {
+        if e.name != list { continue }
+        for f in parse_fex(e.value, .Simple) ?? [] { out.push(f.name.clone()) }
+    }
+    out
+}
+
+/// A field whose value no two records may share, and in how many records each value is.
+priv struct Shared {
+    name: str
+    /// As the descriptor has it.
+    text: Vec<u8>
+    seen: Map<Vec<u8>, u64>
+}
+
+/// The different values that count for the check: for a key, the first one alone.
+priv fn values_of(r: Record, name: str, first_only: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for e in r.elems {
+        if !e.is_field() || e.name != name { continue }
+        if !out.any({ v => v == e.value }) { out.push(e.value.clone()) }
+        if first_only { break }
+    }
+    out
+}
+
+priv fn collect_shared(s: Rset, d: Record, list: str, first_only: bool) -> Vec<Shared> {
+    let out: Vec<Shared> = []
+    for e in d.elems {
+        if e.name != list { continue }
+        let .Some(name) = field_name_arg(e.value) else { continue }
+        let seen: Map<Vec<u8>, u64> = Map.new()
+        for it in s.items {
+            if !it.is_record { continue }
+            for v in values_of(it.record, name, first_only) { seen.update_or_insert(v.clone(), { => 1 }, { n => n += 1 }) }
+        }
+        out.push(Shared { name, text: e.value.clone(), seen })
+    }
+    out
+}
+
+/// A descriptor's rules, read once for all its records.
+priv struct Rules {
+    keys: Vec<Shared> = []
+    singular: Vec<Shared> = []
+    mandatory: Vec<str> = []
+    unique: Vec<str> = []
+    prohibited: Vec<str> = []
+    /// Empty if every field is allowed.
+    allowed: Vec<str> = []
+}
+
+priv fn Rules.of(s: Rset, d: Record) -> Rules {
+    let r = Rules {
+        keys: collect_shared(s, d, "%key", true),
+        singular: collect_shared(s, d, "%singular", false),
+        mandatory: listed(d, "%mandatory"),
+        unique: listed(d, "%unique"),
+        prohibited: listed(d, "%prohibit"),
+        allowed: listed(d, "%allowed"),
+    }
+    if r.allowed.len() > 0 {
+        for n in listed(d, "%mandatory") { r.allowed.push(n.clone()) }
+        for n in listed(d, "%key") { r.allowed.push(n.clone()) }
+    }
+    r
+}
+
+priv fn Db.check_types(db: Db, s: Rset, r: Record, mut rep: Report) needs { Dates } {
+    for e in r.elems {
+        if !e.is_field() { continue }
+        let .Some(t) = s.props.type_of(e.name) else { continue }
+        let wrong: Option<str> = .None
+        if t.kind is .Rec {
+            // A foreign key has the type of the key it stands for.
+            let .Some(other) = db.find(.Some(t.target.clone())) else { continue }
+            let .Some(key) = db.sets[other].props.key() else { continue }
+            if db.sets[other].props.type_of(key) is .Some(key_type) { wrong = key_type.check(e.value) }
+        } else {
+            wrong = t.check(e.value)
+        }
+        if wrong is .Some(what) { rep.add(e.place(r), what, "", "") }
+    }
+}
+
+priv fn Db.check_record(db: Db, s: Rset, rules: Rules, r: Record, mut work: SexWork, mut rep: Report) needs { Dates, std.sys.Stdio } {
+    let at = r.place()
+    for k in rules.keys {
+        let n = r.count(k.name)
+        if n == 0 {
+            rep.add(at, "key field '", k.text, "' not found in record")
+        } else if n > 1 {
+            rep.add(at, "multiple key fields '", k.text, "' in record")
+        } else {
+            for v in values_of(r, k.name, true) {
+                if (k.seen.lookup(v) ?? 0) > 1 { rep.add(at, "duplicated key value in field '", k.name, "' in record") }
+            }
+        }
+    }
+    db.check_types(s, r, mut rep)
+    for name in rules.mandatory { if !r.has(name) { rep.add(at, "mandatory field '", name, "' not found in record") } }
+    for name in rules.unique { if r.count(name) > 1 { rep.add(at, "field '", name, "' should be unique in this record") } }
+    for e in r.elems {
+        if e.is_field() && s.props.is_confidential(e.name) && !is_encrypted(e.value) { rep.add(at, "confidential field is not encrypted", "", "") }
+    }
+    for name in rules.prohibited { if r.has(name) { rep.add(at, "prohibited field '", name, "' found in record") } }
+    for i in 0..s.props.constraints.len() {
+        if !(s.props.constraints[i].eval(r, mut work) ?? false) { rep.add(at, "%constraint[$i] violated in record", "", "") }
+    }
+    if rules.allowed.len() > 0 {
+        for e in r.elems {
+            if e.is_field() && !rules.allowed.any({ n => n == e.name }) { rep.add(at, "field '", e.name, "' not allowed in this record set") }
+        }
+    }
+    for k in rules.singular {
+        if values_of(r, k.name, false).any({ v => (k.seen.lookup(v) ?? 0) > 1 }) {
+            rep.add(at, "duplicated value in singular field '", k.name, "' in record")
+            break
+        }
+    }
+}
+
+priv fn is_url_at(s: [u8], i: u64) -> bool {
+    for p in ["file://", "http://", "ftp://", "https://"] {
+        let end = i + p.len()
+        if end < s.len() && std.bytes.eq(s[i..end], p) && s[end] != ' ' && s[end] != '\t' { return true }
+    }
+    false
+}
+
+/// End of the path at `from`: names with single slashes between them.
+priv fn path_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    loop {
+        let at = if byte_at(s, i) == '/' { i + 1 } else { i }
+        let end = at
+        while end < s.len() && s[end] != '/' && !is_blank(s[end]) { end += 1 }
+        if end == at { return i }
+        i = end
+    }
+}
+
+/// The first path in a `%rec` value that has a blank before it.
+priv fn external_file(value: [u8]) -> Option<Vec<u8>> {
+    for i in 0..value.len() {
+        if is_blank(value[i]) {
+            let end = path_end(value, i + 1)
+            if end > i + 1 { return .Some(value[i + 1..end].to_vec()) }
+        }
+    }
+    .None
+}
+
+priv fn has_url(value: [u8]) -> bool {
+    for i in 0..value.len() { if is_url_at(value, i) { return true } }
+    false
+}
+
+/// Whether a `%rec` value is a type name, with or without a file or URL after it.
+priv fn is_rec_value(value: [u8]) -> bool {
+    let i: u64 = 0
+    while byte_at(value, i) == ' ' || byte_at(value, i) == '\t' { i += 1 }
+    let .Some(end) = name_end(value, i) else { return false }
+    let rest = skip_blanks(value, end)
+    if rest == value.len() { return true }
+    if is_url_at(value, rest) {
+        let stop = rest
+        while stop < value.len() && value[stop] != ' ' && value[stop] != '\t' { stop += 1 }
+        if stop == value.len() { return true }
+    }
+    let stop = path_end(value, rest)
+    if stop == rest { return false }
+    while byte_at(value, stop) == ' ' || byte_at(value, stop) == '\t' { stop += 1 }
+    stop == value.len()
+}
+
+/// Whether `what`, from a `%type` or a `%typedef`, is a type, and if not, what to say of it.
+priv fn check_type_text(s: Rset, what: [u8], bad: str) -> Option<(str, Vec<u8>, str)> {
+    if (try Type.parse(what)).ok() is .Some(_) { return .None }
+    let .Some(end) = type_name_end(what, 0) else { return .Some((bad.clone(), [], "")) }
+    if skip_blanks(what, end) != what.len() { return .Some((bad.clone(), [], "")) }
+    if s.props.is_type_name(ascii(what[0..end])) { return .None }
+    .Some(("the referred type ", what[0..end].to_vec(), " does not exist"))
+}
+
+/// Checks a field of the descriptor.
+priv fn check_rule(s: Rset, d: Record, i: u64, mut rep: Report) {
+    let name = d.elems[i].name.clone()
+    let value = d.elems[i].value.clone()
+    let at = d.elems[i].place(d)
+    let nth: u64 = 0
+    for j in 0..i { if d.elems[j].name == name { nth += 1 } }
+    match name {
+        "%type" => {
+            let from = skip_blanks(value, 0)
+            if csv_names_end(value, from) is .Some(end) {
+                from = skip_blanks(value, end)
+            } else {
+                rep.add(at, "expected a comma-separated list of fields before the type specification", "", "")
+            }
+            if check_type_text(s, value[from..], "invalid type specification") is .Some((what, word, rest)) { rep.add(at, what, word, rest) }
+        }
+        "%typedef" => {
+            let from = skip_blanks(value, 0)
+            if type_name_end(value, from) is .Some(end) {
+                from = skip_blanks(value, end)
+            } else {
+                rep.add(at, "expected a type name before the type specification", "", "")
+            }
+            if check_type_text(s, value[from..], "invalid typedef specification") is .Some((what, word, rest)) { rep.add(at, what, word, rest) }
+        }
+        "%constraint" => if (try Sex.compile(value, false)).ok() is .None {
+            rep.add(d.place(), "value for ", name, "[$nth] is not a valid selection expression")
+        },
+        "%mandatory" | "%unique" | "%prohibit" | "%auto" | "%sort" | "%allowed" => if (try parse_fex(value, .Simple)).ok() is .None {
+            rep.add(d.place(), "value for ", name, "[$nth] is not a list of field names")
+        },
+        "%size" => if parse_size(value) is .None {
+            rep.add(at, "value for ", name, " should be a number optionally preceded by >, <, >= or <=.")
+        },
+        "%confidential" => if !is_name_list(value) { rep.add(at, "value for ", name, " should be a list of field names.") },
+        _ => (),
+    }
+    if name == "%auto" {
+        for f in parse_fex(value, .Simple) ?? [] {
+            let kind = s.props.kind_of(f.name)
+            if kind is .Some(.Int) || kind is .Some(.Range) || kind is .Some(.Uuid) || kind is .Some(.Date) { continue }
+            rep.add(d.place(), "auto-incremented field ", f.name, " should be of type int, range, uuid or date")
+        }
+    }
+}
+
+priv fn check_descriptor(s: Rset, d: Record, mut rep: Report) {
+    let at = d.place()
+    if d.count("%rec") > 1 { rep.add(at, "too many %rec fields in record descriptor", "", "") }
+    if d.index_of("%rec", 0) is .Some(i) {
+        if !is_rec_value(d.elems[i].value) { rep.add(d.elems[i].place(d), "invalid record type ", d.elems[i].value, "") }
+    }
+    for name in ["%key", "%size", "%sort"] {
+        if d.count(name) > 1 { rep.add(at, "only one ", name, " field is allowed in a record descriptor") }
+    }
+    for i in 0..d.elems.len() { if d.elems[i].is_field() { check_rule(s, d, i, mut rep) } }
+}
+
+/// Adds the fields of a descriptor that lives in another file.
+priv fn merge_external(mut s: Rset, d: Record, mut rep: Report) needs { std.sys.Fs } {
+    let .Some(i) = d.index_of("%rec", 0) else { return }
+    let value = d.elems[i].value.clone()
+    if !is_rec_value(value) || has_url(value) { return }
+    let .Some(path) = external_file(value) else { return }
+    let at = d.elems[i].place(d)
+    let .Some(text) = (try std.sys.Fs.read_os(std.path.OsPath.from_bytes(path))).ok() else {
+        rep.add(at, "could not read external descriptor from file ", path, ".")
+        return
+    }
+    let source = std.text.from_utf8_lossy(path)
+    let .Some(db) = (try parse_db(text, source)).ok() else {
+        rep.add(at, "", path, " does not contain valid rec data.")
+        return
+    }
+    let name = s.type_name()
+    let .Some(found) = db.find(name) else {
+        rep.add(at, "", path, " does not contain information for type ${name ?? ""}.")
+        return
+    }
+    let .Some(more) = db.sets[found].descriptor.clone() else { return }
+    let whole = d.clone()
+    whole.other_source = source
+    for e in more.elems {
+        if !e.is_field() || e.name == "%rec" { continue }
+        let copy = e.clone()
+        copy.mark = true
+        whole.elems.push(copy)
+    }
+    s.set_descriptor(.Some(whole))
+}
+
+priv fn Rset.check_size(s: Rset, place: str, mut rep: Report) {
+    let n = s.num_records()
+    let name = s.type_name() ?? ""
+    let min = s.props.min_records
+    let max = s.props.max_records
+    if min == max {
+        if n != min { rep.add(place, "the number of records of type ", name, " should be ${min.to_i64()}.") }
+        return
+    }
+    if n > max { rep.add(place, "too many records of type ", name, ". Maximum allowed are ${max.to_i64()}.") }
+    if n < min { rep.add(place, "too few records of type ", name, ". Minimum allowed are ${min.to_i64()}.") }
+}
+
+/// Checks every record set, and its descriptor. With `external`, descriptors may continue in
+/// another file, as `%rec: Type file` says.
+pub fn Db.check(mut db: Db, external: bool) -> Report needs { Dates, std.sys.Fs, std.sys.Stdio } {
+    let rep = Report {}
+    let work = SexWork {}
+    for n in 0..db.sets.len() {
+        let .Some(d) = db.sets[n].descriptor.clone() else { continue }
+        let before = rep.errors
+        if external { merge_external(mut db.sets[n], d, mut rep) }
+        if rep.errors == before {
+            if db.sets[n].descriptor.clone() is .Some(whole) { check_descriptor(db.sets[n], whole, mut rep) }
+        }
+        if rep.errors == before {
+            db.sets[n].check_size(d.source, mut rep)
+            let rules = Rules.of(db.sets[n], db.sets[n].descriptor.clone() ?? Record {})
+            for it in db.sets[n].items { if it.is_record { db.check_record(db.sets[n], rules, it.record, mut work, mut rep) } }
+        }
+        if external && has_external(d) { db.sets[n].set_descriptor(.Some(d)) }
+    }
+    rep
+}
+
+priv fn has_external(d: Record) -> bool {
+    let .Some(i) = d.index_of("%rec", 0) else { return false }
+    external_file(d.elems[i].value) is .Some(_)
+}

@@ -1,0 +1,249 @@
+/// Field types: what `%type` and `%typedef` declare.
+namespace recutils
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Int
+    Bool
+    Range
+    Real
+    Size
+    Line
+    Regexp
+    Date
+    Email
+    Enum
+    Field
+    Rec
+    Uuid
+}
+
+pub struct Type {
+    pub kind: Kind
+    /// Bounds of a range.
+    pub low: i32 = 0
+    pub high: i32 = 0
+    pub max_size: u64 = 0
+    /// The values of an enum.
+    pub names: Vec<str> = []
+    /// The record type that a `rec` field points to.
+    pub target: str = ""
+    priv re: Option<Re> = .None
+}
+
+/// Not a type.
+pub struct BadType {}
+
+priv const KINDS: [(str, Kind); 13] = [
+    ("int", Kind.Int), ("bool", Kind.Bool), ("range", Kind.Range), ("real", Kind.Real), ("size", Kind.Size),
+    ("line", Kind.Line), ("regexp", Kind.Regexp), ("date", Kind.Date), ("email", Kind.Email), ("enum", Kind.Enum),
+    ("field", Kind.Field), ("rec", Kind.Rec), ("uuid", Kind.Uuid),
+]
+
+/// Reads `MIN`, `MAX` or a number at `from`.
+priv fn range_point(s: [u8], from: u64) -> (i32, u64) fails { BadType } {
+    if std.bytes.starts_with(s[from..], "MIN") { return (std.i32.MIN, from + 3) }
+    if std.bytes.starts_with(s[from..], "MAX") { return (std.i32.MAX, from + 3) }
+    parse_int(s, from) ?? (fail BadType {})
+}
+
+/// Reads the words of an enum. Comments in parentheses may stand between them.
+priv fn enum_names(s: [u8], from: u64) -> Vec<str> fails { BadType } {
+    let out: Vec<str> = []
+    let i = skip_blanks(s, from)
+    while i < s.len() {
+        if s[i] == '(' {
+            i += 1
+            while i < s.len() && s[i] != ')' && s[i] != '(' { i += 1 }
+            if byte_at(s, i) != ')' { fail BadType {} }
+            i += 1
+        } else {
+            let start = i
+            if !is_letter(s[i]) && !is_digit(s[i]) { fail BadType {} }
+            while i < s.len() && (is_word(s[i]) || s[i] == '-') { i += 1 }
+            out.push(ascii(s[start..i]))
+        }
+        i = skip_blanks(s, i)
+    }
+    if out.is_empty() { fail BadType {} }
+    out
+}
+
+/// Reads `/pattern/`, with any character as the slash; doubled, it stands for itself.
+priv fn delimited(s: [u8], from: u64) -> (Vec<u8>, u64) fails { BadType } {
+    let i = skip_blanks(s, from)
+    if i >= s.len() { fail BadType {} }
+    let mark = s[i]
+    let out: Vec<u8> = []
+    i += 1
+    while i < s.len() {
+        if s[i] == mark {
+            if byte_at(s, i + 1) != mark { return (out, i + 1) }
+            i += 1
+        }
+        out.push(s[i])
+        i += 1
+    }
+    fail BadType {}
+}
+
+/// Reads a description such as `int` or `range 1 10`.
+pub fn Type.parse(s: [u8]) -> Type fails { BadType } {
+    let i = skip_blanks(s, 0)
+    let found: Option<Kind> = .None
+    for k in KINDS {
+        if std.bytes.starts_with(s[i..], k.0) {
+            found = .Some(k.1)
+            i += k.0.len()
+            break
+        }
+    }
+    let .Some(kind) = found else { fail BadType {} }
+    let t = Type { kind }
+    match kind {
+        .Size => {
+            let (n, end) = parse_int(s, skip_blanks(s, i)) ?? (fail BadType {})
+            if n < 0 { fail BadType {} }
+            t.max_size = n.to_u64()
+            i = end
+        }
+        .Enum => {
+            t.names = enum_names(s, i)?
+            i = s.len()
+        }
+        .Regexp => {
+            let (pattern, end) = delimited(s, i)?
+            t.re = .Some(Re.compile(pattern, false) catch { BadRegex {} => fail BadType {} })
+            i = end
+        }
+        .Range => {
+            let (low, low_end) = range_point(s, skip_blanks(s, i))?
+            i = skip_blanks(s, low_end)
+            if i == s.len() { t.high = low } else {
+                let (high, end) = range_point(s, i)?
+                t.low = low
+                t.high = high
+                i = end
+            }
+        }
+        .Rec => {
+            let start = skip_blanks(s, i)
+            i = name_end(s, start) ?? (fail BadType {})
+            t.target = ascii(s[start..i])
+        }
+        _ => (),
+    }
+    if skip_blanks(s, i) != s.len() { fail BadType {} }
+    t
+}
+
+priv fn trim_blanks(s: [u8]) -> [u8] from { s } {
+    let from = skip_blanks(s, 0)
+    let to = s.len()
+    while to > from && is_blank(s[to - 1]) { to -= 1 }
+    s[from..to]
+}
+
+priv fn is_real_value(value: [u8]) -> bool {
+    let s = trim_blanks(value)
+    let i: u64 = if byte_at(s, 0) == '-' { 1 } else { 0 }
+    while is_digit(byte_at(s, i)) { i += 1 }
+    if byte_at(s, i) == '.' {
+        let Some(end) = digits_end(s, i + 1) else { return false }
+        i = end
+    }
+    i == s.len()
+}
+
+priv fn is_bool_value(value: [u8]) -> bool {
+    let s = trim_blanks(value)
+    for w in ["1", "yes", "true", "0", "no", "false"] { if std.bytes.eq(s, w) { return true } }
+    false
+}
+
+priv fn is_email(value: [u8]) -> bool {
+    let s = trim_blanks(value)
+    let .Some(at) = std.bytes.find_byte_opt(s, '@') else { return false }
+    let .Some(dot) = std.bytes.rfind_byte(s, '.') else { return false }
+    if at == 0 || dot < at + 2 { return false }
+    for c in s[0..at] { if !is_word(c) && c != '.' && c != '%' && c != '+' && c != '-' { return false } }
+    for c in s[at + 1..dot] { if !is_letter(c) && !is_digit(c) && c != '.' && c != '-' { return false } }
+    for c in s[dot + 1..] { if !is_letter(c) { return false } }
+    let n = s.len() - dot - 1
+    n >= 2 && n <= 4
+}
+
+priv fn is_uuid(s: [u8]) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (s[i] == '-') || (!dash && !is_hex(s[i])) { return false }
+    }
+    true
+}
+
+/// What is wrong with `value`, if something is.
+pub fn Type.check(t: Type, value: [u8]) -> Option<str> needs { Dates } {
+    match t.kind {
+        .Int => if is_int_value(value) { .None } else { .Some("invalid integer.") },
+        .Bool => if is_bool_value(value) { .None } else { .Some("invalid 'bool' value.") },
+        .Real => if is_real_value(value) { .None } else { .Some("invalid 'real' value.") },
+        .Line => if std.bytes.find_byte_opt(value, '\n') is .None { .None } else { .Some("invalid 'line' value.") },
+        .Email => if is_email(value) { .None } else { .Some("invalid email.") },
+        .Field => if is_field_name(trim_blanks(value)) { .None } else { .Some("invalid 'field' value.") },
+        .Uuid => if is_uuid(value) { .None } else { .Some("invalid 'uuid' value.") },
+        .Rec => .None,
+        .Range => {
+            let .Some((n, _)) = parse_int(value, skip_blanks(value, 0)) else { return .Some("invalid 'range' value.") }
+            if n >= t.low && n <= t.high { return .None }
+            .Some("expected an integer between ${t.low} and ${t.high}.")
+        }
+        .Size => if value.len() <= t.max_size { .None } else { .Some("value too large.  Expected a size <= ${t.max_size}.") },
+        .Regexp => {
+            if t.re is .Some(re) && re.is_match(value) { return .None }
+            .Some("value does not match the regexp.")
+        }
+        .Date => {
+            if value.len() == 0 { return .Some("") }
+            if Dates.parse(value) is .Some(_) { .None } else { .Some("invalid date.") }
+        }
+        .Enum => {
+            let word = trim_blanks(value)
+            for n in t.names { if std.bytes.eq(word, n) { return .None } }
+            .Some("invalid enum value.")
+        }
+    }
+}
+
+/// A value made ready to be compared with others of its type.
+@derive(Copy)
+priv enum Rank {
+    /// No such value, or not of the type: the bytes decide.
+    Bytes
+    Int(i64)
+    Real(f64)
+    Date(Stamp)
+}
+
+priv fn rank(kind: Option<Kind>, value: [u8]) -> Rank needs { Dates } {
+    let .Some(k) = kind else { return Rank.Bytes }
+    match k {
+        .Int | .Range => if atoi(value) is .Some(n) { Rank.Int(n.to_i64()) } else { Rank.Bytes },
+        .Real => if atod(value) is .Some(x) { Rank.Real(x) } else { Rank.Bytes },
+        .Bool => {
+            let yes = std.bytes.find(value, 0, value.len(), "1") < value.len() || std.bytes.find(value, 0, value.len(), "yes") < value.len() || std.bytes.find(value, 0, value.len(), "true") < value.len()
+            Rank.Int(if yes { 1 } else { 0 })
+        }
+        .Date => if Dates.parse(value) is .Some(d) { Rank.Date(d) } else { Rank.Bytes },
+        _ => Rank.Bytes,
+    }
+}
+
+priv fn compare_ranked(a: Rank, a_value: [u8], b: Rank, b_value: [u8]) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Real(x), .Real(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+        (.Date(x), .Date(y)) => x.cmp(y),
+        _ => std.bytes.cmp(a_value, b_value),
+    }
+}

@@ -1,0 +1,40 @@
+namespace recutils
+
+test "numbers read the way C reads them" {
+    assert atoi("42") == .Some(42)
+    assert atoi(" -0x1F") == .Some(-31)
+    assert atoi("010") == .Some(8)
+    assert atoi("09") == .None
+    assert atoi("") == .None
+    assert atoi("4 ") == .None
+    assert atoi("4294967297") == .Some(1)
+    assert atoi("99999999999999999999") == .Some(-1)
+    assert atod("1.") == .Some(1.0)
+    assert atod(".5") == .Some(0.5)
+    assert atod("-1e3") == .Some(-1000.0)
+    assert atod("0x10p1") == .Some(32.0)
+    assert atod("1x") == .None
+    assert atod(".") == .None
+}
+
+test "printf's %g and %f" {
+    assert fmt_g(0.0) == "0"
+    assert fmt_g(100000.0) == "100000"
+    assert fmt_g(1000000.0) == "1e+06"
+    assert fmt_g(2.5) == "2.5"
+    assert fmt_g(0.0001) == "0.0001"
+    assert fmt_g(0.00001234) == "1.234e-05"
+    assert fmt_g(2.2250738585072014e-308) == "2.22507e-308"
+    assert fmt_g(1234567.0) == "1.23457e+06"
+    assert fmt_g(999999.5) == "1e+06"
+    assert fmt_f(3.0, 6) == "3.000000"
+    assert fmt_f(-0.5, 6) == "-0.500000"
+}
+
+test "names" {
+    assert field_name_arg("Foo:") == .Some("Foo")
+    assert field_name_arg("Foo") == .Some("Foo")
+    assert field_name_arg("1Foo") == .None
+    assert field_name_arg("") == .None
+    assert normalise_name("Full name") == .Some("Full_name")
+}

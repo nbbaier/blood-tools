@@ -1,0 +1,205 @@
+/// Field expressions: the lists of fields that options such as `-p` take.
+namespace recutils
+
+pub struct FexElem {
+    /// `Name_Sub` for `Name.Sub`.
+    pub name: str
+    /// The text it was read from.
+    pub text: str
+    /// Subscripts, or -1.
+    pub min: i32 = -1
+    pub max: i32 = -1
+    /// The aggregate function in `Func(Name)`, or empty.
+    pub func: str = ""
+    /// The name after `:`, or empty.
+    pub alias: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum FexKind {
+    /// `A B C`
+    Simple
+    /// `A,B,C`
+    Csv
+    /// `A,B[0],C[1-3]:D,Count(E)`
+    Subscripts
+}
+
+/// Bad field expression.
+pub struct BadFex {}
+
+/// Reads `Name` or `Name.Sub` at `from`.
+priv fn take_dotted(s: [u8], from: u64) -> Option<(str, u64)> {
+    let .Some(end) = name_end(s, from) else { return .None }
+    let name = ascii(s[from..end])
+    if byte_at(s, end) != '.' { return .Some((name, end)) }
+    let .Some(sub_end) = name_end(s, end + 1) else { return .None }
+    name.push("_")
+    name.push(ascii(s[end + 1..sub_end]))
+    .Some((name, sub_end))
+}
+
+/// End of `Func(` when `s` starts with `Func(Name)`.
+priv fn call_end(s: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    if !is_letter(byte_at(s, 0)) && byte_at(s, 0) != '_' { return .None }
+    while i < s.len() && is_word(s[i]) { i += 1 }
+    if byte_at(s, i) != '(' { return .None }
+    let .Some((_, end)) = take_dotted(s, i + 1) else { return .None }
+    if byte_at(s, end) == ')' { .Some(i) } else { .None }
+}
+
+priv fn parse_elem(s: [u8]) -> FexElem fails { BadFex } {
+    let e = FexElem { name: "", text: std.text.from_utf8_lossy(s) }
+    let at: u64 = 0
+    if call_end(s) is .Some(paren) {
+        e.func = ascii(s[0..paren])
+        at = paren + 1
+    }
+    let .Some((name, end)) = take_dotted(s, at) else { fail BadFex {} }
+    e.name = name
+    at = end
+    if byte_at(s, at) == '[' {
+        let .Some((min, min_end)) = parse_int(s, at + 1) else { fail BadFex {} }
+        e.min = min
+        at = min_end
+        if byte_at(s, at) == '-' {
+            let .Some((max, max_end)) = parse_int(s, at + 1) else { fail BadFex {} }
+            e.max = max
+            at = max_end
+        }
+        if byte_at(s, at) != ']' { fail BadFex {} }
+        at += 1
+    }
+    if e.func.len() > 0 { at += 1 }
+    if byte_at(s, at) == ':' {
+        let .Some(alias_end) = name_end(s, at + 1) else { fail BadFex {} }
+        e.alias = ascii(s[at + 1..alias_end])
+        at = alias_end
+    }
+    if at != s.len() { fail BadFex {} }
+    e
+}
+
+pub fn parse_fex(s: [u8], kind: FexKind) -> Vec<FexElem> fails { BadFex } {
+    let out: Vec<FexElem> = []
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        let is_end = i == s.len() || (if kind == .Simple { is_blank(s[i]) } else { s[i] == ',' })
+        if !is_end { continue }
+        let piece = s[from..i]
+        from = i + 1
+        if kind == .Subscripts {
+            out.push(parse_elem(piece)?)
+        } else if piece.len() > 0 {
+            let .Some((name, end)) = take_dotted(piece, 0) else { fail BadFex {} }
+            if end != piece.len() { fail BadFex {} }
+            out.push(FexElem { name, text: ascii(piece) })
+        }
+    }
+    if out.is_empty() { fail BadFex {} }
+    out
+}
+
+/// Whether `s` reads as `Name([Sub])?(,...)*` with aliases and calls. An alias may have a dot here,
+/// though reading it then fails; the original draws the same line between the two errors.
+pub fn is_subscript_fex(s: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && s[i] != ',' { continue }
+        if !is_subscript_elem(s[from..i]) { return false }
+        from = i + 1
+    }
+    true
+}
+
+priv fn is_subscript_elem(s: [u8]) -> bool {
+    let at: u64 = 0
+    if call_end(s) is .Some(paren) {
+        let .Some((_, end)) = take_dotted(s, paren + 1) else { return false }
+        at = end + 1
+    } else {
+        let .Some((_, end)) = take_dotted(s, 0) else { return false }
+        at = end
+        if byte_at(s, at) == '[' {
+            let .Some(min_end) = digits_end(s, at + 1) else { return false }
+            at = min_end
+            if byte_at(s, at) == '-' {
+                let .Some(max_end) = digits_end(s, at + 1) else { return false }
+                at = max_end
+            }
+            if byte_at(s, at) != ']' { return false }
+            at += 1
+        }
+    }
+    if byte_at(s, at) == ':' {
+        let .Some((_, end)) = take_dotted(s, at + 1) else { return false }
+        at = end
+    }
+    at == s.len()
+}
+
+priv fn digits_end(s: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() && is_digit(s[i]) { i += 1 }
+    if i == from { .None } else { .Some(i) }
+}
+
+/// Whether `s` is field names with blanks between them.
+pub fn is_name_list(s: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        let .Some(end) = name_end(s, at) else { return false }
+        if end == s.len() { return true }
+        at = skip_blanks(s, end)
+        if at == end { return false }
+    }
+}
+
+/// End of `Name(,Name)*` at `from`; the names may have dots.
+pub fn csv_names_end(s: [u8], from: u64) -> Option<u64> {
+    let .Some((_, first)) = take_dotted_prefix(s, from) else { return .None }
+    let end = first
+    while byte_at(s, end) == ',' {
+        let .Some((_, next)) = take_dotted_prefix(s, end + 1) else { break }
+        end = next
+    }
+    .Some(end)
+}
+
+/// Like [[take_dotted]], but a dot that no name follows is left alone.
+priv fn take_dotted_prefix(s: [u8], from: u64) -> Option<(str, u64)> {
+    if take_dotted(s, from) is .Some(t) { return .Some(t) }
+    let .Some(end) = name_end(s, from) else { return .None }
+    .Some((ascii(s[from..end]), end))
+}
+
+pub fn fex_has(fex: Vec<FexElem>, name: str) -> bool { fex.any { e => e.name == name } }
+
+/// Orders elements by their first subscript, the ones without a subscript moving later.
+pub fn sort_fex(mut fex: Vec<FexElem>) {
+    for i in 1..fex.len() {
+        let j = i
+        while j > 0 && (fex[j - 1].min == -1 || fex[j - 1].min > fex[j].min) {
+            fex.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+/// Field names with `sep` between them.
+pub fn join_names(fex: Vec<FexElem>, sep: str) -> str {
+    let out = ""
+    for i in 0..fex.len() {
+        if i != 0 { out.push(sep) }
+        out.push(fex[i].name)
+    }
+    out
+}
+
+/// Whether the subscripts take in the `nth` field of the name.
+pub fn FexElem.covers(e: FexElem, nth: u64) -> bool {
+    if e.min < 0 { return true }
+    let n = nth.to_i64()
+    if e.max < 0 { n == e.min.to_i64() } else { n >= e.min.to_i64() && n <= e.max.to_i64() }
+}

@@ -1,0 +1,124 @@
+/// Records, record sets and databases as they stand in a rec file.
+namespace recutils
+
+/// A field, or a comment between two fields. Names are ASCII; values are whatever bytes the file
+/// holds.
+pub struct Elem {
+    /// Empty for a comment.
+    pub name: str
+    pub value: Vec<u8>
+    /// Line number, or -1 for a field that no file holds.
+    pub line: i64 = -1
+    /// Offset of the first character, or -1.
+    pub offset: i64 = -1
+    /// Set for fields that come from the record's `other_source`, and for a moment by edits.
+    pub mark: bool = false
+}
+
+pub fn Elem.field(name: str, value: [u8]) -> Elem {
+    Elem { name: name.clone(), value: value.to_vec() }
+}
+
+pub fn Elem.comment(text: [u8]) -> Elem { Elem { name: "", value: text.to_vec() } }
+
+pub fn Elem.is_field(e: Elem) -> bool { e.name.len() > 0 }
+
+/// Fields and comments in file order.
+pub struct Record {
+    pub elems: Vec<Elem> = []
+    /// File name for messages, `stdin`, or empty.
+    pub source: str = ""
+    /// Where the marked fields come from.
+    pub other_source: str = ""
+    pub line: i64 = -1
+    pub offset: i64 = -1
+}
+
+pub fn Record.num_fields(r: Record) -> u64 { r.elems.count { e => e.is_field() } }
+
+/// How many fields are called `name`.
+pub fn Record.count(r: Record, name: str) -> u64 {
+    let n: u64 = 0
+    for e in r.elems { if e.name == name && name.len() > 0 { n += 1 } }
+    n
+}
+
+pub fn Record.has(r: Record, name: str) -> bool { r.index_of(name, 0) is .Some(_) }
+
+/// Position in `elems` of the `nth` field called `name`, counted from 0.
+pub fn Record.index_of(r: Record, name: str, nth: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0..r.elems.len() {
+        if r.elems[i].name == name && r.elems[i].is_field() {
+            if seen == nth { return .Some(i) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// The value of the first field called `name`.
+pub fn Record.value(r: Record, name: str) -> Option<Vec<u8>> {
+    if r.index_of(name, 0) is .Some(i) { return .Some(r.elems[i].value.clone()) }
+    .None
+}
+
+/// Removes the `nth` field called `name`, or all of them.
+pub fn Record.remove(mut r: Record, name: str, nth: Option<u64>) {
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < r.elems.len() {
+        if r.elems[i].is_field() && r.elems[i].name == name {
+            let hit = if nth is .Some(n) { n == seen } else { true }
+            seen += 1
+            if hit {
+                let _ = r.elems.try_remove(i)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Drops fields that repeat an earlier name and value.
+pub fn Record.uniq(mut r: Record) {
+    let i: u64 = 0
+    while i < r.elems.len() {
+        let dup = false
+        if r.elems[i].is_field() {
+            for j in 0..i {
+                if r.elems[j].name == r.elems[i].name && r.elems[j].value == r.elems[i].value {
+                    dup = true
+                    break
+                }
+            }
+        }
+        if dup { let _ = r.elems.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// A record, or a comment that stands between records.
+pub struct Item {
+    pub is_record: bool
+    pub record: Record = Record {}
+    pub note: Vec<u8> = []
+}
+
+pub fn Item.of(move r: Record) -> Item { Item { is_record: true, record: r } }
+
+pub fn Item.comment(text: [u8]) -> Item { Item { is_record: false, note: text.to_vec() } }
+
+/// A record set: a descriptor (the record with `%rec`), if there is one, and what follows it.
+pub struct Rset {
+    pub descriptor: Option<Record> = .None
+    /// How many items come before the descriptor.
+    pub descriptor_pos: u64 = 0
+    pub items: Vec<Item> = []
+    pub props: Props = Props {}
+}
+
+pub fn Rset.num_records(s: Rset) -> u64 { s.items.count { it => it.is_record } }
+
+pub struct Db {
+    pub sets: Vec<Rset> = []
+}

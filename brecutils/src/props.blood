@@ -1,0 +1,212 @@
+/// What a record descriptor says about its records.
+namespace recutils
+
+pub struct FieldProps {
+    pub name: str
+    pub is_key: bool = false
+    pub is_auto: bool = false
+    pub is_confidential: bool = false
+    /// Declared in place (a position in `Props.kinds`), or else by the name of a `%typedef`.
+    pub kind: Option<u64> = .None
+    pub type_name: str = ""
+}
+
+/// A `%typedef`: a type, or another name for one.
+pub struct TypeDef {
+    pub name: str
+    pub kind: Option<u64> = .None
+    pub to: str = ""
+}
+
+pub struct Props {
+    /// The field mentioned last comes first.
+    pub fields: Vec<FieldProps> = []
+    pub types: Vec<TypeDef> = []
+    pub kinds: Vec<Type> = []
+    pub order_by: Vec<FexElem> = []
+    pub min_records: u64 = 0
+    pub max_records: u64 = 18446744073709551615
+    pub constraints: Vec<Sex> = []
+}
+
+priv fn Props.at(mut p: Props, name: str) -> u64 {
+    if p.fields.find_index({ f => f.name == name }) is .Some(i) { return i }
+    try { p.fields.insert(0, FieldProps { name: name.clone() })? } catch { NotFound {} => () }
+    0
+}
+
+/// A `%type` value taken apart: the fields, and the type's description or name.
+pub struct TypeDecl {
+    pub fields: Vec<FexElem>
+    pub what: Vec<u8>
+}
+
+/// Reads a `%type` value, or `.None` if it is no such thing.
+pub fn parse_type_decl(value: [u8]) -> Option<TypeDecl> {
+    let from = skip_blanks(value, 0)
+    let .Some(end) = csv_names_end(value, from) else { return .None }
+    let what = value[skip_blanks(value, end)..]
+    if (try Type.parse(what)).ok() is .None {
+        let .Some(name) = type_name_end(what, 0) else { return .None }
+        if skip_blanks(what, name) != what.len() { return .None }
+    }
+    let .Some(fields) = (try parse_fex(value[from..end], .Csv)).ok() else { return .None }
+    .Some(TypeDecl { fields, what: what.to_vec() })
+}
+
+/// A `%size` value: a comparison (`<`, `<=`, `>`, `>=` or empty) and a number.
+pub fn parse_size(value: [u8]) -> Option<(str, u64)> {
+    let i = skip_blanks(value, 0)
+    let op = ""
+    if byte_at(value, i) == '<' || byte_at(value, i) == '>' {
+        op.push(if value[i] == '<' { "<" } else { ">" })
+        i += 1
+        if byte_at(value, i) == '=' {
+            op.push("=")
+            i += 1
+        }
+    }
+    let from = skip_blanks(value, i)
+    let .Some(end) = int_end(value, from) else { return .None }
+    if skip_blanks(value, end) != value.len() { return .None }
+    let .Some((n, _)) = parse_int(value, from) else { return .None }
+    .Some((op, n.to_i64().to_u64()))
+}
+
+priv fn Props.add_kind(mut p: Props, text: [u8]) -> Option<u64> {
+    let .Some(t) = (try Type.parse(text)).ok() else { return .None }
+    p.kinds.push(t)
+    .Some(p.kinds.len() - 1)
+}
+
+priv fn Props.add_type(mut p: Props, value: [u8]) {
+    let .Some(decl) = parse_type_decl(value) else { return }
+    for f in decl.fields {
+        let i = p.at(f.name)
+        p.fields[i].kind = p.add_kind(decl.what)
+        p.fields[i].type_name = ""
+        if p.fields[i].kind is .None { p.fields[i].type_name = ascii(decl.what[0..type_name_end(decl.what, 0) ?? 0]) }
+    }
+}
+
+priv fn Props.add_typedef(mut p: Props, value: [u8]) {
+    let from = skip_blanks(value, 0)
+    let .Some(end) = type_name_end(value, from) else { return }
+    let def = TypeDef { name: ascii(value[from..end]), kind: p.add_kind(value[end..]) }
+    if def.kind is .None {
+        let to = skip_blanks(value, end)
+        let .Some(to_end) = type_name_end(value, to) else { return }
+        def.to = ascii(value[to..to_end])
+    }
+    let old = p.types.find_index { t => t.name == def.name }
+    if old is .Some(i) { p.types[i] = def } else { p.types.push(def) }
+}
+
+priv fn Props.add_size(mut p: Props, value: [u8]) {
+    let .Some((op, n)) = parse_size(value) else { return }
+    match op {
+        "" => {
+            p.min_records = n
+            p.max_records = n
+        }
+        "<" => p.max_records = n.wrapping_sub(1),
+        "<=" => p.max_records = n,
+        ">" => p.min_records = n.wrapping_add(1),
+        _ => p.min_records = n,
+    }
+}
+
+pub fn Props.of(d: Record) -> Props {
+    let p = Props {}
+    let sized = false
+    for e in d.elems {
+        match e.name {
+            "%type" => p.add_type(e.value),
+            "%typedef" => p.add_typedef(e.value),
+            "%key" => {
+                let from = skip_blanks(e.value, 0)
+                if name_end(e.value, from) is .Some(end) {
+                    let i = p.at(ascii(e.value[from..end]))
+                    p.fields[i].is_key = true
+                }
+            }
+            "%auto" => for f in parse_fex(e.value, .Simple) ?? [] {
+                let i = p.at(f.name)
+                p.fields[i].is_auto = true
+            },
+            "%confidential" => for f in parse_fex(e.value, .Simple) ?? [] {
+                let i = p.at(f.name)
+                p.fields[i].is_confidential = true
+            },
+            "%sort" => p.order_by = parse_fex(e.value, .Simple) ?? p.order_by.clone(),
+            "%size" => if !sized {
+                p.add_size(e.value)
+                sized = true
+            },
+            "%constraint" => if (try Sex.compile(e.value, false)).ok() is .Some(sex) { p.constraints.push(sex) },
+            _ => (),
+        }
+    }
+    p.kinds.push(Type { kind: .Int })
+    let int = p.kinds.len() - 1
+    for f in mut p.fields { if f.is_auto && f.kind is .None && f.type_name.is_empty() { f.kind = .Some(int) } }
+    p
+}
+
+/// The type of a field, seen through `%typedef`. A type that is defined as itself is no type.
+priv fn Props.type_id(p: Props, field: str) -> Option<u64> {
+    let .Some(i) = p.fields.find_index({ f => f.name == field }) else { return .None }
+    if p.fields[i].kind is .Some(t) { return .Some(t) }
+    p.named_type(p.fields[i].type_name)
+}
+
+priv fn Props.named_type(p: Props, first: str) -> Option<u64> {
+    let name = first.clone()
+    for _ in 0..p.types.len() {
+        let .Some(j) = p.types.find_index({ t => t.name == name }) else { return .None }
+        if p.types[j].kind is .Some(t) { return .Some(t) }
+        name = p.types[j].to.clone()
+    }
+    .None
+}
+
+pub fn Props.type_of(p: Props, field: str) -> Option<view Type> from { p } {
+    if p.type_id(field) is .Some(t) { p.kinds.get_view(t) } else { .None }
+}
+
+pub fn Props.kind_of(p: Props, field: str) -> Option<Kind> {
+    if p.type_of(field) is .Some(t) { .Some(t.kind) } else { .None }
+}
+
+pub fn Props.key(p: Props) -> Option<str> {
+    for f in p.fields { if f.is_key { return .Some(f.name.clone()) } }
+    .None
+}
+
+pub fn Props.is_confidential(p: Props, field: str) -> bool { p.fields.any { f => f.name == field && f.is_confidential } }
+
+pub fn Props.confidential(p: Props) -> Vec<str> { [f.name.clone() for f in p.fields if f.is_confidential] }
+
+pub fn Rset.set_descriptor(mut s: Rset, move d: Option<Record>) {
+    s.props = if d is .Some(r) { Props.of(r) } else { Props {} }
+    s.descriptor = d
+}
+
+/// The name in `%rec`.
+pub fn Rset.type_name(s: Rset) -> Option<str> {
+    let .Some(d) = s.descriptor else { return .None }
+    let .Some(i) = d.index_of("%rec", 0) else { return .None }
+    let value = d.elems[i].value[0..]
+    for at in 0..value.len() { if name_end(value, at) is .Some(end) { return .Some(ascii(value[at..end])) } }
+    .None
+}
+
+/// Gives the record set a type, writing a descriptor if it has none.
+pub fn Rset.set_type(mut s: Rset, name: str) {
+    let d = std.mem.replace(mut s.descriptor, .None) ?? Record {}
+    if d.index_of("%rec", 0) is .Some(i) { d.elems[i].value = std.bytes.of_str(name) } else { d.elems.push(Elem.field("%rec", name)) }
+    s.set_descriptor(.Some(d))
+}
+
+/// Whether a `%typedef` of that name leads to a type.
+pub fn Props.is_type_name(p: Props, name: str) -> bool { p.named_type(name) is .Some(_) }

@@ -1,0 +1,36 @@
+/// One program for all the tools: it is the tool whose name it is called by.
+namespace recutils
+
+priv fn arguments() -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while std.sys.Env.arg_bytes(i) is .Some(a) {
+        out.push(a.into_vec())
+        i += 1
+    }
+    out
+}
+
+/// The part of a path after the last slash.
+priv fn base_name(path: [u8]) -> str {
+    let from = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
+    std.text.from_utf8_lossy(path[from..])
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = arguments()
+        let tool = if std.sys.Env.arg0_bytes() is .Some(a) { base_name(a) } else { "" }
+        if !is_tool(tool) && argv.len() > 0 {
+            tool = std.text.from_utf8_lossy(argv[0])
+            let _ = argv.try_remove(0)
+        }
+        if !is_tool(tool) {
+            std.sys.Stdio.eprintln("Usage: recutils TOOL [OPTION]... [FILE]...\n\nThe tools: ${TOOLS.to_vec()}\nA link to this program with a tool's name runs that tool.")
+            return 1
+        }
+        let zone = local_zone()
+        let now = now_stamp()
+        provide { Dates.Live(move zone, now) } { run_tool(tool, argv) }
+    }
+}

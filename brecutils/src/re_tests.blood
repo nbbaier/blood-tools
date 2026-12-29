@@ -1,0 +1,47 @@
+namespace recutils
+
+priv fn check(pattern: str, text: str, icase: bool) -> bool {
+    (try Re.compile(pattern, icase)).ok() is .Some(re) && re.is_match(text)
+}
+
+priv fn refused(pattern: str) -> bool { (try Re.compile(pattern, false)).ok() is .None }
+
+test "regular expressions follow glibc" {
+    assert check("a.c", "xa\ncx", false)
+    assert check("[^a]", "\n", false)
+    assert check("^ab$$", "ab", false)
+    assert !check("^ab$$", "ab\n", false)
+    assert !check("^b", "a\nb", false)
+    assert check("ABC", "xabcx", true)
+    assert check("[A-C]+x", "abx", true)
+    assert check("", "", false)
+    assert check("", "z", false)
+    assert check("a|", "z", false)
+    assert check("(|a)b", "b", false)
+    assert check("x{2}", "axxb", false)
+    assert check("^x{,2}$$", "xx", false)
+    assert check("^(a+)?$$", "aaa", false)
+    assert check("^a+?$$", "", false)
+    assert check("^a**$$", "aaa", false)
+    assert check("[]a]", "]", false)
+    assert check("[\\]", "\\", false)
+    assert check("[a\\-z]", "b", false)
+    assert check("a)", "a)", false)
+    assert check("\\.", ".", false)
+    assert !check("\\.", "x", false)
+    assert check("^\\n$$", "n", false)
+    assert check("^.$$", "é", false)
+    assert check("[[:alpha:]_-]+", "-", false)
+    assert check("\\bfoo\\b", "a foo b", false)
+    assert check("\\<foo\\>", "a foo b", false)
+    assert !check("\\<foo\\>", "a foos b", false)
+    assert check("(a|b)\\1", "xbb", false)
+    assert !check("^(a|b)\\1$$", "ab", false)
+    assert check("}", "}", false)
+}
+
+test "bad regular expressions are refused" {
+    for p in ["*a", "a|*", "(", "(*a)", "[", "[a", "a{", "a{x}", "a{3,2}", "[[:foo:]]", "\\", "[b-a]", "\\1", "^*"] {
+        assert refused(p)
+    }
+}
