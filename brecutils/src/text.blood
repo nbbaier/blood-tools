@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Small readers over bytes: C's number parsing, and the few fixed patterns rec files use.
-namespace recutils
+namespace brecutils
 
 pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
 

@@ -1,4 +1,4 @@
-# recutils-blood
+# brecutils
 
 The command line tools of [GNU recutils](https://www.gnu.org/software/recutils/) 1.9, ported to the
 [Blood](https://github.com/anomalyco/blood) language. They work on text databases in the rec format:
@@ -35,7 +35,7 @@ Needs Blood 0.0.26. Blood is early and changes between releases, so the version 
 ./install.sh ~/.local/bin
 ```
 
-That builds one program, `recutils`, and links the nine tool names to it. `recutils recsel …` works
+That builds one program, `brecutils`, and links the nine tool names to it. `brecutils recsel …` works
 without links. The script refuses to replace tools that it didn't put there, such as a GNU install.
 So far it has been built and run on Linux only.
 

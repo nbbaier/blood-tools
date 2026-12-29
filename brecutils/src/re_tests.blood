@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
-namespace recutils
+namespace brecutils
 
 priv fn check(pattern: str, text: str, icase: bool) -> bool {
     (try Re.compile(pattern, icase)).ok() is .Some(re) && re.is_match(text)

@@ -4,7 +4,7 @@
 ///
 /// The key is the password repeated to 16 bytes and the check is a CRC. That keeps files readable by
 /// both programs, and it is weak: treat it as a curtain, not as a safe.
-namespace recutils
+namespace brecutils
 
 pub const ENCRYPTED: str = "encrypted-"
 

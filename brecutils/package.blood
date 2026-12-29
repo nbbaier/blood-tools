@@ -1,8 +1,8 @@
-/// `recutils`: GNU recutils' command line tools, for text databases in the rec format.
+/// `brecutils`: GNU recutils' command line tools, for text databases in the rec format.
 Package {
-    name: "recutils"
+    name: "brecutils"
     version: "0.1.0"
-    entry: "recutils.main"
+    entry: "brecutils.main"
     toolchain: "0.0.26"
     deps: [
         Dep { name: "regex", source: .Blood, caps: [] }

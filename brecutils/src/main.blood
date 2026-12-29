@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// One program for all the tools: it is the tool whose name it is called by.
-namespace recutils
+namespace brecutils
 
 priv fn arguments() -> Vec<Vec<u8>> needs { std.sys.Env } {
     let out: Vec<Vec<u8>> = []
@@ -28,7 +28,7 @@ pub fn main() -> u8 {
             let _ = argv.try_remove(0)
         }
         if !is_tool(tool) {
-            std.sys.Stdio.eprintln("Usage: recutils TOOL [OPTION]... [FILE]...\n\nThe tools: ${TOOLS.to_vec()}\nA link to this program with a tool's name runs that tool.")
+            std.sys.Stdio.eprintln("Usage: brecutils TOOL [OPTION]... [FILE]...\n\nThe tools: ${TOOLS.to_vec()}\nA link to this program with a tool's name runs that tool.")
             return 1
         }
         let zone = local_zone()

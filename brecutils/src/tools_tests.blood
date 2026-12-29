@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-namespace recutils
+namespace brecutils
 
 priv const BOOKS: str = "# two\n# lines\n\n%rec: Book\n%key: Id\n%type: Year int\n%sort: Year\n\nId: 1\nYear: 1984\n\nId: 2\nYear: 65\n"
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Selection expressions: what `-e` takes, and what fills the slots of recfmt.
-namespace recutils
+namespace brecutils
 
 @derive(Copy, Eq)
 priv enum Op {

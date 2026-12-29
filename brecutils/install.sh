@@ -5,17 +5,19 @@ set -e
 dir=${1:-$HOME/.local/bin}
 case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
 cd "$(dirname "$0")"
-blood build recutils.main -o ./bin/recutils
+blood build brecutils.main -o ./bin/brecutils
 mkdir -p "$dir"
 for tool in recsel recins recdel recset recinf recfix recfmt csv2rec rec2csv; do
-    if [ -e "$dir/$tool" ] && [ "$(readlink "$dir/$tool")" != recutils ]; then
+    # `recutils` is what this package was called at first.
+    link=$(readlink "$dir/$tool" || true)
+    if [ -e "$dir/$tool" ] && [ "$link" != brecutils ] && [ "$link" != recutils ]; then
         echo "install.sh: $dir/$tool is already there and is not from this package" >&2
         exit 1
     fi
 done
-cp bin/recutils "$dir/recutils.new"
-mv "$dir/recutils.new" "$dir/recutils"
+cp bin/brecutils "$dir/brecutils.new"
+mv "$dir/brecutils.new" "$dir/brecutils"
 for tool in recsel recins recdel recset recinf recfix recfmt csv2rec rec2csv; do
-    ln -sf recutils "$dir/$tool"
+    ln -sf brecutils "$dir/$tool"
 done
 echo "Installed in $dir"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 // Follows parse-datetime from gnulib, Copyright (C) Free Software Foundation, Inc.
-namespace recutils
+namespace brecutils
 
 priv fn secs(text: str) -> i64 {
     provide { Dates.Fixed } { if Dates.parse(text) is .Some(s) { s.secs } else { -1 } }

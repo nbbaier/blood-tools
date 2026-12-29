@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Work on whole record sets: sorting, grouping, `%auto` fields and renames.
-namespace recutils
+namespace brecutils
 
 /// What the sort needs to know of one record: a value for each sort field.
 priv struct SortKey {

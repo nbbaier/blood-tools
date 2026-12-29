@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// What a record descriptor says about its records.
-namespace recutils
+namespace brecutils
 
 pub struct FieldProps {
     pub name: str

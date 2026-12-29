@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// The `--help` texts, from GNU recutils 1.9.
-namespace recutils
+namespace brecutils
 
 priv const RECSEL_HELP: [str; 36] = [
     "Usage: recsel [OPTION]... [-t TYPE] [-j FIELD] [-n INDEXES | -e RECORD_EXPR | -q STR | -m NUM] [-c | (-p|-P) FIELD_EXPR] [FILE]...",
@@ -215,7 +215,7 @@ priv const REC2CSV_HELP: [str; 10] = [
 ]
 
 priv const HELP_FOOTER: [str; 2] = [
-    "This is recutils-blood, a port of GNU recutils to the Blood language.",
+    "This is brecutils, a port of GNU recutils to the Blood language.",
     "Don't report its bugs to the GNU project.",
 ]
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
-namespace recutils
+namespace brecutils
 
 priv const PERSON: str = "Name: Ann\nAge: 30\nMail: a@x\nMail: b@y\nScore: 2.5\nBorn: 1 Jan 1990\n"
 

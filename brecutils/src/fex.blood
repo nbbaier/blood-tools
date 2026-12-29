@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Field expressions: the lists of fields that options such as `-p` take.
-namespace recutils
+namespace brecutils
 
 pub struct FexElem {
     /// `Name_Sub` for `Name.Sub`.

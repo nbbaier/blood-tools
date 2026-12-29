@@ -2,7 +2,7 @@
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 // Follows parse-datetime from gnulib, Copyright (C) Free Software Foundation, Inc.
 /// Dates in the free forms that GNU's `parse_datetime` reads: "2 days ago", "17 Jun 1992 10:00 CET".
-namespace recutils
+namespace brecutils
 
 /// A moment, in seconds and nanoseconds since 1970 UTC.
 @derive(Copy, Eq, Ord)

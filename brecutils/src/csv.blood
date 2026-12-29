@@ -2,7 +2,7 @@
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 // Follows libcsv, Copyright (C) Robert Gamble and (C) 2010-2022 Jose E. Marchesi.
 /// Comma-separated values, read and written like libcsv does it.
-namespace recutils
+namespace brecutils
 
 /// A quote where strict CSV has none, or one that is never closed.
 @derive(Copy)

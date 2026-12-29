@@ -2,7 +2,7 @@
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// The tools themselves. Each reads its options in order, so that of two mistakes the first one
 /// is reported.
-namespace recutils
+namespace brecutils
 
 priv fn run_recsel(argv: Vec<Vec<u8>>) needs { Dates, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Tty } fails { Stop } {
     let tool = "recsel"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
-namespace recutils
+namespace brecutils
 
 test "values that recutils encrypted can be read, and written the same" {
     // recins -s secret, value "gnu", salt aside.

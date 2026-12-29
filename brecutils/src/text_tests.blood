@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
-namespace recutils
+namespace brecutils
 
 test "numbers read the way C reads them" {
     assert atoi("42") == .Some(42)

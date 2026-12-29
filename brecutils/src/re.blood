@@ -2,7 +2,7 @@
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// POSIX extended regular expressions, as glibc reads them. The pattern is rewritten in the syntax
 /// of the `regex` package, which does the matching.
-namespace recutils
+namespace brecutils
 
 /// The pattern is not a regular expression.
 @derive(Copy)

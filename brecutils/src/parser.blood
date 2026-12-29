@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Reads rec text. Accepts and rejects what GNU's parser does, with its messages.
-namespace recutils
+namespace brecutils
 
 /// Where reading stopped, and what was expected there.
 pub struct ParseError {

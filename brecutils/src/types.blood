@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Field types: what `%type` and `%typedef` declare.
-namespace recutils
+namespace brecutils
 
 @derive(Copy, Eq)
 pub enum Kind {

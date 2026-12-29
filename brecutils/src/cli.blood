@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// What the tools share: options, messages, reading and writing files.
-namespace recutils
+namespace brecutils
 
 /// Ends the program. What there was to say has been said.
 @derive(Copy)
@@ -145,7 +145,7 @@ pub fn print(bytes: [u8]) needs { std.sys.Stdio } fails { Stop } {
 pub const VERSION: str = "0.1.0"
 
 priv fn version_text(tool: str) -> str {
-    let out = "$tool (recutils-blood) $VERSION, after GNU recutils 1.9\n\n"
+    let out = "$tool (brecutils) $VERSION, after GNU recutils 1.9\n\n"
     out.push("Copyright (C) 2010-2020 Jose E. Marchesi (GNU recutils).\n")
     out.push("License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>.\n")
     out.push("This is free software: you are free to change and redistribute it.\n")

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// The integrity check: whether records keep to what their descriptor says.
-namespace recutils
+namespace brecutils
 
 /// The complaints so far, a line for each.
 pub struct Report {

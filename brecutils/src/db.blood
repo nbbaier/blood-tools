@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Based on GNU recutils, Copyright (C) 2010-2020 Jose E. Marchesi.
 /// Finding records in a database, and adding, removing and changing them.
-namespace recutils
+namespace brecutils
 
 /// Which records an operation is about. With nothing set, it is about all of them.
 pub struct Selection {
