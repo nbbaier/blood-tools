@@ -5,6 +5,7 @@ Small programs ported to the [Blood](https://github.com/anomalyco/blood) languag
 | Port | What it is | License |
 | --- | --- | --- |
 | [brecutils](brecutils) | GNU recutils' tools for plain-text databases (`recsel`, `recins`, …) | GPL-3.0 |
+| [btry](btry) | `try`, a home for experiments with a fuzzy selector, and `fork` | MIT |
 
 Each folder has its own README, license and `install.sh`. There is no license for the repo as a whole,
 since a port often has to keep the one of the program it follows.
