@@ -1,0 +1,79 @@
+/// The tries there are, and how well each fits what was typed.
+namespace btry
+
+pub struct Entry {
+    pub name: str
+    pub path: str
+    /// When it was last touched, in seconds since 1970.
+    pub touched: i64 = 0
+    /// Whether it is a link, as one that graduated is.
+    pub link: bool = false
+    pub marked: bool = false
+    pub score: f32 = 0.0
+    /// Which bytes of the name were typed.
+    pub hits: Vec<u64> = []
+}
+
+/// Every directory in `base` that isn't hidden, by name.
+pub fn scan(base: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for it in std.sys.Fs.list(base) ?? [] {
+        if it.name.starts_with(".") { continue }
+        if it.kind is .File { continue }
+        let path = join_path(base, it.name)
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? (continue)
+        if !(st.kind is .Dir) { continue }
+        out.push(Entry { name: it.name.clone(), path, touched: std.i64.div_floor(st.modified.ns, 1000000000), link: it.kind is .Symlink })
+    }
+    out
+}
+
+/// What a recent touch is worth: 3 right now, 1.5 three hours later.
+priv fn recency(touched: i64, now: i64) -> f32 {
+    let hours = std.num.max(now - touched, 0).to_f64() / 3600.0
+    (3.0 / (hours + 1.0).sqrt()).to_f32()
+}
+
+/// Scores a name against `query`, whose letters must all be in it in this order. A space stands for a dash. The points are for
+/// letters at the start of a word, close together and early, and for short, dated and recent names.
+pub fn Entry.rank(mut e: Entry, query: str, now: i64) -> bool {
+    let text: str = std.text.ascii_lower_str(e.name)
+    let want: str = std.text.ascii_lower_str(query).replace(" ", "-")
+    e.hits = []
+    e.score = recency(e.touched, now)
+    if want.is_empty() { return true }
+    let points: f32 = 0.0
+    let next: u64 = 0
+    for i in 0..text.len() {
+        if next == want.len() { break }
+        if text.byte(i) != want.byte(next) { continue }
+        points += 1.0
+        if i == 0 || !is_word(text.byte(i - 1)) { points += 1.0 }
+        if e.hits.len() > 0 {
+            let gap = i - e.hits[e.hits.len() - 1] - 1
+            points += (2.0 / (gap.to_f64() + 1.0).sqrt()).to_f32()
+        }
+        e.hits.push(i)
+        next += 1
+    }
+    if next < want.len() {
+        e.hits = []
+        e.score = 0.0
+        return false
+    }
+    points = points * (want.len().to_f32() / (e.hits[e.hits.len() - 1] + 1).to_f32())
+    points = points * (10.0 / (text.len().to_f32() + 10.0))
+    if date_len(e.name) > 0 { points += 2.0 }
+    e.score += points
+    true
+}
+
+/// How long ago, roughly.
+pub fn ago(touched: i64, now: i64) -> str {
+    let s = now - touched
+    if s < 60 { return "just now" }
+    if s < 3600 { return "${s / 60}m ago" }
+    if s < 86400 { return "${s / 3600}h ago" }
+    if s < 604800 { return "${s / 86400}d ago" }
+    "${s / 604800}w ago"
+}

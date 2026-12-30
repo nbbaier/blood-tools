@@ -1,0 +1,131 @@
+/// Copies of tries: the files that git wouldn't ignore, in a repository of their own.
+namespace btry
+
+pub struct CopyFailed {
+    pub path: str
+    pub why: str
+}
+
+priv fn git(dir: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    // What this program prints is for the shell to run, so nothing else may.
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd) ?? (return false)
+    out.status == .Code(0)
+}
+
+/// What git answers, or `""`.
+priv fn ask_git(dir: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    cmd.stderr = .Null
+    let out = std.sys.Process.run_status(cmd) ?? (return "")
+    out.stdout
+}
+
+/// Makes `to` a copy of the try in `from`. With `history` it gets the commits as well.
+pub fn copy_try(from: str, to: str, history: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys } fails { CopyFailed } {
+    let is_repo = std.sys.Fs.exists(join_path(from, ".git")) ?? false
+    if is_repo && history {
+        if !git(from, ["clone", "--quiet", "--no-local", "--", from.clone(), to.clone()]) { fail CopyFailed { path: to.clone(), why: "git could not clone it" } }
+        for remote in ask_git(to, ["remote"]).split("\n") { if !remote.is_empty() { git(to, ["remote", "remove", remote.clone()]) } }
+        // What was deleted but not committed is deleted in the copy too.
+        for gone in ask_git(from, ["ls-files", "-z", "--deleted"]).split("\0") {
+            if !gone.is_empty() { let _r = (try std.sys.Fs.remove(join_path(to, gone))).ok() }
+        }
+    }
+    copy_tree(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to), std.path.OsPath.from_str(from))?
+    if is_repo && !history {
+        let done = git(to, ["init", "--quiet"]) && git(to, ["add", "."]) && git(to, ["commit", "--quiet", "--allow-empty", "-m", "Fork from ${base_name(from)}"])
+        if !done { std.sys.Stdio.eprintln("Note: the files are copied, but git could not commit them") }
+    }
+}
+
+priv fn failed(path: std.path.OsPath, why: str) -> CopyFailed { CopyFailed { path: path.to_str_lossy(), why: why.clone() } }
+
+/// Copies a directory. `top` is the try that it belongs to.
+priv fn copy_tree(from: std.path.OsPath, to: std.path.OsPath, top: std.path.OsPath) needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } fails { CopyFailed } {
+    copy_dir(from, to)?
+    let roots = [from.clone()].to_vec()
+    let rules = walk.IgnoreOptions { no_ignore_dot: true, no_ignore_global: true, no_ignore_exclude: true, no_ignore_files: true, no_ignore_parent: true }
+    let w = walk.Walk.new(walk.Options { roots, hidden: true, gitignore: .Always, ignore: rules })
+    while w.next_raw() is .Some(e) {
+        if e.depth == 0 { continue }
+        let dest = to.join(e.rel.view_of())
+        match e.kind {
+            .Dir => copy_dir(e.path, dest)?,
+            .File => copy_file(e.path, dest)?,
+            .Symlink => copy_link(e.path, dest, top)?,
+            .Other => (),
+        }
+    }
+    for error in w.all_errors() { fail failed(from, error) }
+}
+
+/// Makes room for something of another kind. After a clone, what is there may be out of date.
+priv fn clear_way(dest: std.path.OsPath, kind: std.sys.FileKind) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_os(dest) ?? (return)
+    if st.kind == kind { return }
+    if st.kind == .Dir {
+        let path = dest.to_str() ?? (return)
+        let _r = (try std.sys.Fs.remove_tree(path)).ok()
+    } else {
+        let _r = (try std.sys.Fs.remove_os(dest)).ok()
+    }
+}
+
+priv fn copy_dir(from: std.path.OsPath, dest: std.path.OsPath) needs { std.sys.Fs } fails { CopyFailed } {
+    clear_way(dest, .Dir)
+    if std.sys.Fs.exists_os(dest) ?? false { return }
+    try {
+        let mode = std.sys.Fs.stat_follow_os(from)?.mode.to_u32()
+        // Files have to go in, also if the original is read-only.
+        std.sys.Fs.create_dir_mode_os(dest, (mode & 0o777) | 0o700)?
+    } catch { e => fail failed(dest, "$e") }
+}
+
+priv fn copy_file(from: std.path.OsPath, dest: std.path.OsPath) needs { std.sys.Fs, std.os.Libc } fails { CopyFailed } {
+    clear_way(dest, .File)
+    try {
+        if from.is_valid_utf8() && dest.is_valid_utf8() {
+            std.sys.Fs.copy_file(from.to_str_lossy(), dest.to_str_lossy())?
+            return
+        }
+        let bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_into_os(from, mut bytes)?
+        let fd = std.sys.Fs.open_mode_os(dest, .Truncate, std.sys.Fs.stat_os(from)?.mode.to_u32() & 0o777)?
+        let written = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close(move fd)?
+        written?
+    } catch { e => fail failed(from, "$e") }
+}
+
+/// A link to a place in the same try stays a link, and so does a broken one. Behind any other is
+/// something that the copy should have for itself.
+priv fn copy_link(from: std.path.OsPath, dest: std.path.OsPath, top: std.path.OsPath) needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } fails { CopyFailed } {
+    let path = from.to_str_lossy()
+    let target = std.sys.Fs.read_link(path) ?? ""
+    // A clone has the links that are in git already.
+    if !target.is_empty() && (std.sys.Fs.read_link(dest.to_str_lossy()) ?? "") == target { return }
+    let real = std.sys.Fs.resolve(path) ?? path
+    let real_top = std.sys.Fs.resolve(top.to_str_lossy()) ?? top.to_str_lossy()
+    let inside = !target.starts_with("/") && is_within(real, real_top)
+    // Following a link to a directory that it is in itself would never end.
+    let around = is_within(std.sys.Fs.resolve(dir_name(path)) ?? path, real)
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(from)
+    if !target.is_empty() && (inside || around || st.is_none()) {
+        let _r = (try std.sys.Fs.remove_os(dest)).ok()
+        try { std.sys.Fs.symlink(target, dest.to_str_lossy())? } catch { e => fail failed(from, "$e") }
+        return
+    }
+    let behind = st ?? (return)
+    match behind.kind {
+        .Dir => copy_tree(from, dest, top)?,
+        .File => copy_file(std.path.OsPath.from_str(real), dest)?,
+        _ => (),
+    }
+}

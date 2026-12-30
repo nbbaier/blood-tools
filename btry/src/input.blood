@@ -1,0 +1,65 @@
+/// A line of text that is being typed.
+namespace btry
+
+pub struct Input {
+    pub chars: Vec<std.text.Char> = []
+    /// How many characters are before the cursor.
+    pub cursor: u64 = 0
+}
+
+pub fn Input.new(text: str) -> Input {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let cursor = chars.len()
+    Input { chars, cursor }
+}
+
+pub fn Input.text(i: Input) -> str { text_of(i.chars) }
+
+pub fn text_of(chars: [std.text.Char]) -> str {
+    let out = ""
+    for c in chars { out.push_char(c) }
+    out
+}
+
+pub fn Input.is_empty(i: Input) -> bool { i.chars.is_empty() }
+
+priv fn Input.cut(mut i: Input, from: u64, to: u64) {
+    let rest = i.chars.view_of()[..from].to_vec()
+    for c in i.chars.view_of()[to..] { rest.push(c) }
+    i.chars = rest
+    i.cursor = from
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool { c >= 128 || is_word(c.to_u8()) }
+
+/// Takes a key, if it is one for editing.
+pub fn Input.key(mut i: Input, key: Key) -> bool {
+    let at = i.cursor
+    let len = i.chars.len()
+    match key {
+        .Char(c) => {
+            let rest = i.chars.view_of()[..at].to_vec()
+            rest.push(c)
+            for x in i.chars.view_of()[at..] { rest.push(x) }
+            i.chars = rest
+            i.cursor = at + 1
+        }
+        .Home | .Ctrl('A') => i.cursor = 0,
+        .End | .Ctrl('E') => i.cursor = len,
+        .Left | .Ctrl('B') => if at > 0 { i.cursor = at - 1 },
+        .Right | .Ctrl('F') => if at < len { i.cursor = at + 1 },
+        .Backspace => if at > 0 { i.cut(at - 1, at) },
+        .Delete => if at < len { i.cut(at, at + 1) },
+        .Ctrl('K') => i.cut(at, len),
+        .Ctrl('U') => i.cut(0, at),
+        .Ctrl('W') => {
+            let from = at
+            while from > 0 && !is_word_char(i.chars[from - 1]) { from -= 1 }
+            while from > 0 && is_word_char(i.chars[from - 1]) { from -= 1 }
+            i.cut(from, at)
+        }
+        _ => return false,
+    }
+    true
+}

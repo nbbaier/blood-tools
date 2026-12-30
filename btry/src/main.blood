@@ -1,0 +1,321 @@
+/// `btry`: `try`, the home for every experiment, in Blood. After `try` by Tobi Lütke.
+namespace btry
+
+pub const VERSION: str = "0.1.0"
+
+/// What the command line asks for.
+struct Options {
+    words: Vec<str> = []
+    path: Option<str> = .None
+    typed: str = ""
+    trial: Trial = Trial {}
+    history: bool = false
+    color: bool = true
+    help: bool = false
+    version: bool = false
+}
+
+/// The tries, and all that is needed to work on them.
+struct Program {
+    options: Options
+    base: str
+    home: str
+    cwd: str
+    today: str
+    now: i64
+}
+
+priv fn read_options(args: Vec<str>) -> Options fails { Stop } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let flag = arg.clone()
+        let value: Option<str> = .None
+        if (try arg.find("=")).ok() is .Some(at) {
+            flag = arg[..at].clone()
+            value = .Some(arg[at + 1..].clone())
+        }
+        if flag == "--path" || flag == "--and-keys" || flag == "--and-type" {
+            if value.is_none() {
+                if i == args.len() { fail Stop { why: "$flag needs a value" } }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            let text = value ?? ""
+            match flag {
+                "--path" => o.path = .Some(text),
+                "--and-keys" => o.trial.keys = .Some(text),
+                "--and-type" => o.typed = text,
+                _ => (),
+            }
+            continue
+        }
+        match arg {
+            "--help" | "-h" => o.help = true,
+            "--version" | "-v" => o.version = true,
+            "--no-colors" => o.color = false,
+            "--no-expand-tokens" => (),
+            "--and-exit" => o.trial.once = true,
+            "--preserve-history" => o.history = true,
+            "--fresh-repo" => o.history = false,
+            _ => o.words.push(arg),
+        }
+    }
+    o
+}
+
+/// The reason for giving up.
+struct Stop { why: str }
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Text for the shell to run, or for a person who runs this program directly.
+priv fn put(text: str) needs { std.sys.Stdio } { let _r = (try std.sys.Stdio.write_out(text)).ok() }
+
+/// What there is to know. A `#title#` and a `~remark~` get colors.
+priv fn help(base: str, color: bool) -> str {
+    let text = "#try# $VERSION (btry) - an ephemeral workspace manager
+
+#Set it up in your shell:#
+  eval \"$$(btry init)\"                          ~# bash and zsh~
+  btry init | source                            ~# fish~
+
+#Commands:#
+  try [query]                 ~Choose a try, or create one~
+  try <url> [name]            ~Clone a repository into a new try; a GitHub pull request works too~
+  try clone <url> [name]      ~The same~
+  try fork [query]            ~Copy a try; --preserve-history keeps its commits~
+  try . <name>                ~Add a worktree of this repository~
+  try <./path> [name]         ~Add a worktree of another one~
+  try worktree <name>         ~Like try . <name>~
+  try --help, try --version
+
+#Keys:#
+  ↑ ↓ PgUp PgDn, ^P ^N        ~Move~
+  Enter                       ~Go to the try, or create it~
+  ^T                          ~Create a try with the typed name~
+  ^R                          ~Rename~
+  ^G                          ~Graduate: move it to your projects, and leave a link~
+  ^D                          ~Mark for deletion; Enter then asks~
+  Esc                         ~Cancel~
+
+#Settings:#
+  TRY_PATH                    ~Where the tries are; now BASE~
+  TRY_PROJECTS                ~Where they graduate to; the directory above the tries by default~
+  NO_COLOR, --no-colors       ~No colors~
+  --path <dir>                ~Goes before TRY_PATH~
+"
+    paint(text, color).replace("BASE", base)
+}
+
+/// Turns `#title#` and `~remark~` into colors, or into nothing.
+priv fn paint(text: str, color: bool) -> str {
+    let out = ""
+    let in_title = false
+    let in_remark = false
+    for c in text.chars() {
+        if c == '~' {
+            in_remark = !in_remark
+            if color { out.push(if in_remark { DARK } else { RESET }) }
+        } else if c == '#' && !in_remark {
+            in_title = !in_title
+            if color { out.push(if in_title { TITLE } else { RESET }) }
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn Program.choose(g: Program, move query: str, title: str, pick_only: bool) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } fails { Stop } {
+    let named = setting("TRY_PROJECTS")
+    let projects = if named.is_empty() { dir_name(g.base) } else { full_path(named, g.home, g.cwd) }
+    let projects_from = if named.is_empty() { "Next to the tries (TRY_PROJECTS can change this)." } else { "In your TRY_PROJECTS." }
+    let at = Setting { base: g.base.clone(), home: g.home.clone(), cwd: g.cwd.clone(), projects, projects_from, today: g.today.clone(), now: g.now }
+    let p = Picker.new(move at, query)
+    p.pick_only = pick_only
+    if !title.is_empty() { p.title = title.clone() }
+    p.run(g.options.trial, g.options.color) ?? fail Stop { why: "try needs an interactive terminal" }
+}
+
+priv fn Program.select(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } fails { Stop } {
+    let base = g.base.clone()
+    match g.choose("${std.text.join(words.to_vec(), "-")}${g.options.typed}", "", false)? {
+        .Open { path } => open_script(std.sys.Fs.resolve(path) ?? path),
+        .Create { name } => create_script(join_path(base, name)),
+        .Delete { names } => delete_script(base, names, g.cwd),
+        .Rename { from, to } => rename_script(base, from, to),
+        .Graduate { from, to } => graduate_script(from, to, is_worktree(from)),
+        .Cancel | .Stay => fail Stop { why: "Cancelled." },
+    }
+}
+
+/// Whether git keeps this directory as a worktree of a repository somewhere else.
+priv fn is_worktree(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(join_path(path, ".git")) ?? "").contains("/worktrees/")
+}
+
+priv fn in_repo(dir: str) -> bool needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        if is_taken(at, ".git") { return true }
+        if at == "/" { return false }
+        at = dir_name(at)
+    }
+}
+
+priv fn as_name(text: str) -> str fails { Stop } {
+    clean_name(text.replace("/", "-")) ?? fail Stop { why: "Error: '$text' has something in it that a name can't have" }
+}
+
+priv fn Program.clone_repo(g: Program, words: [str]) -> Script needs { std.sys.Fs } fails { Stop } {
+    if words.len() == 0 { fail Stop { why: "Usage: try clone <url> [name]" } }
+    let from = parse_url(words[0]) ?? fail Stop { why: "Error: Unable to parse git URI: ${words[0]}" }
+    let name = if words.len() > 1 { std.text.join(words[1..].to_vec(), "-") }
+        else if from.owner.is_empty() { from.repo.clone() }
+        else { "${from.owner}-${from.repo}" }
+    clone_script(from, join_path(g.base, free_name(g.base, g.today, as_name(name)?)))
+}
+
+/// A worktree of the repository around `dir`, or an empty try if there is none.
+priv fn Program.worktree(g: Program, dir: str, name: str) -> Script needs { std.sys.Fs } fails { Stop } {
+    let from = full_path(dir, g.home, g.cwd)
+    if !is_dir(from) { fail Stop { why: "Error: $dir is not a directory" } }
+    let to = join_path(g.base, free_name(g.base, g.today, as_name(if name.is_empty() { base_name(from) } else { name })?))
+    if !in_repo(from) { return create_script(to) }
+    worktree_script(if from == g.cwd { "" } else { from }, to)
+}
+
+priv fn is_path(word: str) -> bool { word == "." || word == ".." || word.starts_with("./") || word.starts_with("../") || word.starts_with("/") || word.starts_with("~/") }
+
+priv fn Program.fork(g: Program, words: [str]) -> Script needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, walk.DarwinBulkSys } fails { Stop } {
+    let query = std.text.join(words.to_vec(), "-")
+    let found: Vec<str> = []
+    let entries = scan(g.base)
+    for e in mut entries { if e.rank(query, g.now) { found.push(e.path.clone()) } }
+    if found.is_empty() { fail Stop { why: if query.is_empty() { "Error: There are no tries yet" } else { "Error: No try found matching '$query'" } } }
+    let from = found[0].clone()
+    if query.is_empty() || found.len() > 1 {
+        from = match g.choose(query, "Select try to fork:", true)? {
+            .Open { path } => path,
+            _ => fail Stop { why: "Cancelled." },
+        }
+    }
+    let name = copy_name(g.base, g.today, base_name(from))
+    let to = join_path(g.base, name)
+    say("Forking ${base_name(from)}...")
+    try { copy_try(std.sys.Fs.resolve(from) ?? from, to, g.options.history)? } catch {
+        CopyFailed { path, why } => fail Stop { why: "Error: Fork failed at $path: $why" },
+    }
+    say("Forked to $name")
+    Script { cd: .Some(to) }
+}
+
+/// What a command comes down to, or `.None` if there is no such command.
+priv fn Program.route(g: Program, words: [str]) -> Option<Script> needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, walk.DarwinBulkSys } fails { Stop } {
+    if words.len() == 0 { return .None }
+    let rest = words[1..]
+    let first = words[0].clone()
+    match first {
+        "clone" => return .Some(g.clone_repo(rest)?),
+        "fork" | "_fork" => return .Some(g.fork(rest)?),
+        "cd" => {
+            if rest.len() > 0 && (rest[0] == "clone" || is_url(rest[0]) || is_path(rest[0])) { return g.route(rest)? }
+            return .Some(g.select(rest)?)
+        }
+        "worktree" => {
+            if rest.len() == 0 { fail Stop { why: "Usage: try worktree <name>" } }
+            if rest.len() == 1 && !is_path(rest[0]) { return .Some(g.worktree(".", rest[0])?) }
+            let dir = if rest[0] == "dir" { "." } else { rest[0].clone() }
+            return .Some(g.worktree(dir, std.text.join(rest[1..].to_vec(), "-"))?)
+        }
+        _ => (),
+    }
+    if is_url(first) { return .Some(g.clone_repo(words)?) }
+    if is_path(first) {
+        if first == "." && rest.len() == 0 { fail Stop { why: "Usage: try . <name>\nThe name argument is required for worktree creation." } }
+        return .Some(g.worktree(first, std.text.join(rest.to_vec(), "-"))?)
+    }
+    .None
+}
+
+/// Runs a script, except for the part that only a shell can do for itself.
+priv fn run_directly(s: Script) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !s.steps.is_empty() {
+        let cmd = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut cmd, "bash")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, std.text.join(s.steps, " && "))
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let out = std.sys.Process.run_status(cmd) ?? (return false)
+        if out.status != .Code(0) { return false }
+    }
+    if s.cd is .Some(path) { put("cd ${quote(path)}\n$path\n") }
+    true
+}
+
+priv fn start() -> bool needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, walk.DarwinBulkSys } fails { Stop } {
+    let options = read_options(std.os.args())?
+    if !setting("NO_COLOR").is_empty() { options.color = false }
+    let home = setting("HOME")
+    let real = std.sys.Fs.resolve(".") ?? "/"
+    // The way that the person came, if it leads through a link.
+    let cwd = setting("PWD")
+    if !cwd.starts_with("/") || (std.sys.Fs.resolve(cwd) ?? "") != real { cwd = real }
+    let words = options.words.clone()
+    let exec = words.len() > 0 && words[0] == "exec"
+    if exec { words = words[1..].to_vec() }
+    let init = words.len() > 0 && words[0] == "init"
+
+    let path = options.path.clone() ?? setting("TRY_PATH")
+    if init && words.len() > 1 { path = words[1].clone() }
+    let chosen = options.path.is_some() || (init && words.len() > 1)
+    if path.is_empty() {
+        if home.is_empty() { fail Stop { why: "Error: Could not determine tries path. Set HOME or use --path." } }
+        path = "~/src/tries"
+    }
+    let base = full_path(path, home, cwd)
+
+    if options.help || (words.is_empty() && !exec && !options.version) {
+        say(help(base, options.color))
+        return true
+    }
+    if options.version {
+        let text = "try $VERSION (btry)"
+        put(if exec { "printf '%s\\n' ${quote(text)}\n" } else { "$text\n" })
+        return true
+    }
+    if init {
+        let me = std.sys.Process.self_path() ?? "btry"
+        put(init_script(setting("SHELL").contains("fish"), me, if chosen { .Some(base) } else { .None }))
+        return true
+    }
+    let made: Option<()> = try std.sys.Fs.make_dir_all(base)
+    if made.is_none() { fail Stop { why: "Error: Could not create tries directory: $base" } }
+
+    let at = std.sys.Clock.wall()
+    let date = (std.time.local(at) ?? std.time.at_offset(at, 0)).date
+    let g = Program { options, base, home, cwd, today: "$date", now: std.i64.div_floor(at.ns, 1000000000) }
+    // What isn't a command is something to search for.
+    let script = g.route(words.view_of())? ?? g.select(words.view_of())?
+    if !exec { return run_directly(script) }
+    let labels: Vec<str> = []
+    if script.cd is .Some(to) { labels = tab_labels(to) }
+    put(script.text(labels))
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys } {
+            let ok = try { start()? } catch { Stop { why } => {
+                say(why)
+                false
+            } }
+            if ok { 0 } else { 1 }
+        }
+    }
+}

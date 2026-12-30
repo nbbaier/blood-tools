@@ -1,0 +1,55 @@
+namespace btry
+
+test "dates before and after a name" {
+    assert undated("2025-01-02-alpha") == "alpha"
+    assert undated("alpha-2025-01-02") == "alpha-2025-01-02"
+    assert undated("2025-1-02-alpha") == "2025-1-02-alpha"
+    assert undated("2025-01-02-") == "2025-01-02-"
+    assert stem_of("2025-01-02-alpha-2024-05-06") == "alpha"
+    assert stem_of("2025-01-02-alpha-2") == "alpha-2"
+}
+
+test "clean names" {
+    assert clean_name("two  words") == .Some("two-words")
+    assert clean_name(" -a--b- ") == .Some("a-b")
+    assert clean_name("año_1.x") == .Some("año_1.x")
+    assert clean_name("a/b") == .None
+    assert clean_name("a;b") == .None
+    assert clean_name("--") == .None
+}
+
+test "paths" {
+    assert full_path("~/x", "/home/me", "/w") == "/home/me/x"
+    assert full_path("../x", "/home/me", "/w/y") == "/w/x"
+    assert full_path("~", "/home/me", "/w") == "/home/me"
+    assert dir_name("/a") == "/"
+    assert dir_name("/a/b") == "/a"
+    assert is_within("/a/b", "/a")
+    assert !is_within("/ab", "/a")
+}
+
+priv fn named(url: str) -> str {
+    let s = parse_url(url) ?? (return "-")
+    "${s.owner} ${s.repo} ${s.pull}".trim()
+}
+
+test "addresses of repositories" {
+    assert named("https://github.com/me/tool.git") == "me tool"
+    assert named("https://github.com/me/tool") == "me tool"
+    assert named("https://github.com/me/tool/pull/12") == "me tool 12"
+    assert named("https://github.com/me/tool/tree/main") == "me tool"
+    assert named("git@github.com:me/tool.git") == "me tool"
+    assert named("ssh://git@host:2222/me/tool.git") == "me tool"
+    assert named("deploy@host:src/team/project.git") == "deploy project"
+    assert named("git@host:src/team/project") == "src project"
+    assert named("https://") == "-"
+    assert named("nothing") == "-"
+}
+
+test "what is an address" {
+    assert is_url("https://x.org/a")
+    assert is_url("git@x.org:a")
+    assert is_url("me@x.org:a/b.git")
+    assert !is_url("redis")
+    assert !is_url("notes.git")
+}

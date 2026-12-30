@@ -1,0 +1,135 @@
+/// Keys, from the bytes that a terminal sends or from the text of a test.
+namespace btry
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char { c: std.text.Char }
+    /// With the letter in upper case.
+    Ctrl { letter: u8 }
+    Enter
+    Esc
+    Up
+    Down
+    Left
+    Right
+    Home
+    End
+    PageUp
+    PageDown
+    Backspace
+    Delete
+    /// The window has a new size.
+    Resize
+    /// Something that means nothing here, such as a click.
+    Other
+}
+
+/// Bytes that have come in and are not a key yet.
+pub struct Decoder {
+    priv bytes: Vec<u8> = []
+    /// Inside of pasted text, where a line break isn't a press of Enter.
+    priv pasting: bool = false
+}
+
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) { for b in bytes { d.bytes.push(b) } }
+
+pub fn Decoder.is_empty(d: Decoder) -> bool { d.bytes.is_empty() }
+
+priv fn Decoder.take(mut d: Decoder, n: u64, key: Key) -> Option<Key> {
+    d.bytes = d.bytes.view_of()[n..].to_vec()
+    .Some(key)
+}
+
+/// The next key, or `.None` if its end is missing. With `done` there is no more to wait for: an
+/// escape on its own is then the Esc key.
+pub fn Decoder.next(mut d: Decoder, done: bool) -> Option<Key> {
+    let n = d.bytes.len()
+    if n == 0 { return .None }
+    let c = d.bytes[0]
+    if c == 27 { return d.escape(done) }
+    if c >= 128 {
+        let size: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else if c >= 192 { 2 } else { 1 }
+        if n < size && !done { return .None }
+        let end = std.num.min(size, n)
+        let text = (try std.text.from_utf8_slice(d.bytes.view_of()[..end])).ok() ?? (return d.take(1, .Other))
+        for ch in text.chars() { return d.take(end, .Char(ch)) }
+    }
+    let key = control(c)
+    if d.pasting && !(key is .Char(_)) { key = .Other }
+    d.take(1, key)
+}
+
+priv fn control(c: u8) -> Key {
+    if c == 13 { return .Enter }
+    if c == 8 || c == 127 { return .Backspace }
+    if c >= 1 && c <= 26 { return .Ctrl(c + 64) }
+    if c < 32 { return .Other }
+    .Char(std.text.Char(c.to_u32()))
+}
+
+priv fn Decoder.escape(mut d: Decoder, done: bool) -> Option<Key> {
+    let n = d.bytes.len()
+    if n == 1 { return if done { d.take(1, .Esc) } else { .None } }
+    let second = d.bytes[1]
+    if second == 27 { return d.take(1, .Esc) }
+    if second != '[' && second != 'O' { return d.take(2, .Other) }
+    let end: u64 = 2
+    // A sequence ends with a letter or a `~`.
+    while end < n && (d.bytes[end] < 64 || d.bytes[end] > 126) { end += 1 }
+    if end == n { return if done { d.take(n, .Other) } else { .None } }
+    let params = std.text.from_utf8_lossy(d.bytes.view_of()[2..end])
+    let last = d.bytes[end]
+    if last == '~' && params == "200" { d.pasting = true }
+    if last == '~' && params == "201" { d.pasting = false }
+    let key: Key = match last {
+        'A' => .Up,
+        'B' => .Down,
+        'C' => .Right,
+        'D' => .Left,
+        'H' => .Home,
+        'F' => .End,
+        't' => .Resize,
+        '~' => match params {
+            "1" | "7" => .Home,
+            "4" | "8" => .End,
+            "3" => .Delete,
+            "5" => .PageUp,
+            "6" => .PageDown,
+            _ => .Other,
+        },
+        _ => .Other,
+    }
+    d.take(end + 1, key)
+}
+
+priv const NAMED: [(str, Key); 18] = [
+    ("ENTER", .Enter), ("RETURN", .Enter), ("ESC", .Esc), ("ESCAPE", .Esc), ("UP", .Up), ("DOWN", .Down),
+    ("LEFT", .Left), ("RIGHT", .Right), ("HOME", .Home), ("END", .End), ("PAGEUP", .PageUp),
+    ("PAGEDOWN", .PageDown), ("BACKSPACE", .Backspace), ("BS", .Backspace), ("DELETE", .Delete),
+    ("TAB", .Ctrl('I')), ("SPACE", .Char(std.text.Char(32))), ("CTRL-H", .Backspace),
+]
+
+/// Reads the keys of a test: names and text between commas (`beta,CTRL-R,TYPE=new name,ENTER`),
+/// or bytes as a terminal sends them.
+pub fn read_script(text: str) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let d = Decoder {}
+    for part in text.split(",") {
+        let upper = std.text.ascii_upper_str(part)
+        let known = false
+        for (name, key) in NAMED {
+            if name == upper {
+                out.push(key)
+                known = true
+            }
+        }
+        if known { continue }
+        if upper.len() == 6 && upper.starts_with("CTRL-") {
+            out.push(.Ctrl(upper.byte(5)))
+            continue
+        }
+        if upper.starts_with("TYPE=") { d.feed(part[5..]) } else { d.feed(part) }
+        while d.next(true) is .Some(key) { out.push(key) }
+    }
+    out
+}

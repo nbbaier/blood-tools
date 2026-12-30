@@ -1,0 +1,127 @@
+/// The shell commands that `try` leaves for the shell to run: only the shell itself can change its
+/// directory. They have to mean the same in bash, zsh and fish.
+namespace btry
+
+pub struct Script {
+    /// Commands that each need the one before to have worked.
+    pub steps: Vec<str> = []
+    /// Where the shell should end up, if there is a new place.
+    pub cd: Option<str> = .None
+}
+
+/// One word for the shell, whatever is in it.
+pub fn quote(text: str) -> str { "'${text.replace("'", "'\"'\"'")}'" }
+
+/// A name inside the current directory. One that starts with a dash is not an option.
+priv fn quote_name(name: str) -> str { if name.starts_with("-") { quote("./$name") } else { quote(name) } }
+
+pub fn open_script(path: str) -> Script { Script { steps: ["touch ${quote(path)}"], cd: .Some(path.clone()) } }
+
+pub fn create_script(path: str) -> Script { Script { steps: ["mkdir -p ${quote(path)}"], cd: .Some(path.clone()) } }
+
+pub fn clone_script(from: Source, path: str) -> Script {
+    let to = quote(path)
+    let steps: Vec<str> = ["git clone ${quote(from.url)} $to"]
+    if !from.pull.is_empty() {
+        steps.push("git -C $to fetch origin 'pull/${from.pull}/head'")
+        steps.push("git -C $to checkout --detach FETCH_HEAD")
+    }
+    Script { steps, cd: .Some(path.clone()) }
+}
+
+/// `repo` is empty for the repository around the current directory.
+pub fn worktree_script(repo: str, path: str) -> Script {
+    let git = if repo.is_empty() { "git" } else { "git -C ${quote(repo)}" }
+    Script { steps: ["$git worktree add ${quote(path)}"], cd: .Some(path.clone()) }
+}
+
+/// Deletes tries, then goes back to `cwd`, unless that was in one of them.
+pub fn delete_script(base: str, names: Vec<str>, cwd: str) -> Script {
+    let steps: Vec<str> = ["cd ${quote(base)}"]
+    for name in names {
+        let word = quote_name(name)
+        steps.push("test -d $word && rm -rf $word")
+    }
+    steps.push("cd ${quote(cwd)} 2>/dev/null || cd ${quote(base)}")
+    Script { steps }
+}
+
+pub fn rename_script(base: str, from: str, to: str) -> Script {
+    Script { steps: ["cd ${quote(base)}", "mv ${quote_name(from)} ${quote_name(to)}"], cd: .Some(join_path(base, to)) }
+}
+
+/// Moves a try out, and leaves a link to it in its place.
+pub fn graduate_script(from: str, to: str, is_worktree: bool) -> Script {
+    let steps: Vec<str> = []
+    if is_worktree {
+        // Git has to know where the worktree went, and can be asked only from inside.
+        steps.push("cd ${quote(from)}")
+        steps.push("git worktree move ${quote(from)} ${quote(to)}")
+    } else {
+        steps.push("mv ${quote(from)} ${quote(to)}")
+    }
+    steps.push("ln -s ${quote(to)} ${quote(from)}")
+    steps.push("echo ${quote("Graduated: ${base_name(from)} → $to")}")
+    Script { steps, cd: .Some(to.clone()) }
+}
+
+/// The script as the shell gets it. `labels` are commands that may fail.
+pub fn Script.text(s: Script, labels: Vec<str>) -> str {
+    let lines = s.steps.clone()
+    if s.cd is .Some(path) {
+        lines.push("cd ${quote(path)}")
+        lines.push("printf '%s\\n' ${quote(path)}")
+        for label in labels { lines.push(label.clone()) }
+    }
+    "# if you can read this, you didn't launch try from an alias. run try --help.\n${std.text.join(lines, " && \\\n  ")}\n"
+}
+
+/// A setting from the environment, or `""`.
+pub fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Commands that put a try's name on its tab, in the terminals that `env` says are around it.
+pub fn tab_labels(path: str) -> Vec<str> needs { std.sys.Env } {
+    let label = quote("try: ${undated(base_name(path))}")
+    let pane = setting("HERDR_PANE_ID")
+    let out: Vec<str> = []
+    if setting("HERDR_ENV") == "1" && !pane.is_empty() {
+        out.push("command -v herdr >/dev/null 2>&1 && herdr pane report-metadata ${quote(pane)} --source try --title $label >/dev/null 2>&1 || true")
+        let space = setting("HERDR_WORKSPACE_ID")
+        if pane.ends_with(":p1") && !space.is_empty() {
+            out.push("command -v herdr >/dev/null 2>&1 && herdr workspace rename ${quote(space)} $label >/dev/null 2>&1 || true")
+        }
+    } else if !setting("CMUX_SOCKET_PATH").is_empty() || !setting("CMUX_BUNDLE_ID").is_empty() {
+        out.push("command -v cmux >/dev/null 2>&1 && cmux rename-tab $label >/dev/null 2>&1 || true")
+    }
+    out
+}
+
+/// The function that the shell runs as `try`. Without a `path`, `TRY_PATH` counts each time.
+pub fn init_script(fish: bool, program: str, path: Option<str>) -> str {
+    let me = quote(program)
+    if fish {
+        let at = if path is .Some(p) { quote(p) } else { "(if set -q TRY_PATH; echo \"$$TRY_PATH\"; else; echo \"$$HOME/src/tries\"; end)" }
+        return "function try
+  set -l out ($me exec --path $at $$argv 2>/dev/tty | string collect)
+  set -l code $$pipestatus[1]
+  if test $$code -ne 0
+    test -n \"$$out\"; and echo $$out
+    return $$code
+  end
+  eval $$out
+end
+"
+    }
+    let at = if path is .Some(p) { quote(p) } else { "\"$${TRY_PATH:-$$HOME/src/tries}\"" }
+    "try() {
+  local out code
+  out=$$($me exec --path $at \"$$@\" 2>/dev/tty)
+  code=$$?
+  if [ $$code -ne 0 ]; then
+    [ -n \"$$out\" ] && printf '%s\\n' \"$$out\"
+    return $$code
+  fi
+  eval \"$$out\"
+}
+"
+}

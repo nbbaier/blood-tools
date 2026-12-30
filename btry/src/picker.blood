@@ -1,0 +1,211 @@
+/// The state of the selector, and what each key does to it. Nothing here draws or reads keys.
+namespace btry
+
+@derive(Copy, Eq, Show)
+pub enum Mode { List, Delete, Rename, Graduate }
+
+/// What the selector was closed with.
+pub enum Choice {
+    /// Nothing yet.
+    Stay
+    Cancel
+    Open { path: str }
+    Create { name: str }
+    Delete { names: Vec<str> }
+    Rename { from: str, to: str }
+    Graduate { from: str, to: str }
+}
+
+/// Where the selector is, and when.
+pub struct Setting {
+    pub base: str
+    pub home: str
+    pub cwd: str
+    /// Where a try goes when it graduates, and how that was decided.
+    pub projects: str
+    pub projects_from: str
+    /// `YYYY-MM-DD`.
+    pub today: str
+    /// Seconds since 1970.
+    pub now: i64
+}
+
+pub struct Picker {
+    pub at: Setting
+    pub title: str = "🏠 Try Directory Selection"
+    /// Only for choosing a try there is.
+    pub pick_only: bool = false
+    pub entries: Vec<Entry> = []
+    /// Which entries match, best first.
+    pub shown: Vec<u64> = []
+    /// A place in `shown`, or the row after it, which creates a try.
+    pub selected: u64 = 0
+    /// The first line of the list that is on the screen, and how many are.
+    pub top: u64 = 0
+    pub page: u64 = 10
+    pub query: Input = Input {}
+    pub mode: Mode = .List
+    /// The answer that a dialog is asking for.
+    pub field: Input = Input {}
+    /// What went wrong, for the person to read.
+    pub note: str = ""
+}
+
+pub fn Picker.new(move at: Setting, query: str) -> Picker needs { std.sys.Fs } {
+    let entries = scan(at.base)
+    let p = Picker { at, entries, query: Input.new(query) }
+    p.search()
+    p
+}
+
+/// Finds and sorts the entries for the query.
+pub fn Picker.search(mut p: Picker) {
+    let query = p.query.text()
+    let found: Vec<(f32, u64)> = []
+    for i in 0..p.entries.len() {
+        if p.entries[i].rank(query, p.at.now) { found.push((p.entries[i].score, i)) }
+    }
+    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    p.shown = [f.1 for f in found]
+    p.selected = 0
+    p.top = 0
+}
+
+pub fn Picker.can_create(p: Picker) -> bool { !p.pick_only && !p.query.is_empty() }
+
+/// The entry under the arrow.
+pub fn Picker.current(p: Picker) -> Option<u64> {
+    if p.selected < p.shown.len() { .Some(p.shown[p.selected]) } else { .None }
+}
+
+pub fn Picker.marked(p: Picker) -> Vec<str> { [e.name.clone() for e in p.entries if e.marked] }
+
+/// The name for a try called what was typed.
+pub fn Picker.new_name(p: Picker) -> Option<str> {
+    let name = clean_name(p.query.text()) ?? (return .None)
+    .Some("${p.at.today}-$name")
+}
+
+priv fn Picker.create(mut p: Picker) -> Choice {
+    if p.query.is_empty() {
+        p.note = "Type a name first"
+        return .Stay
+    }
+    if p.new_name() is .Some(name) { return .Create(name) }
+    p.note = "A name can have letters, digits, dots, dashes and underscores"
+    .Stay
+}
+
+pub fn Picker.key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
+    if key == .Resize || key == .Other { return .Stay }
+    p.note = ""
+    if p.mode != .List { return p.dialog_key(key) }
+    let rows = p.shown.len() + (if p.can_create() { 1 } else { 0 })
+    let last = if rows > 0 { rows - 1 } else { 0 }
+    match key {
+        .Esc | .Ctrl('C') => {
+            if p.marked().is_empty() { return .Cancel }
+            for i in 0..p.entries.len() { p.entries[i].marked = false }
+        }
+        .Up | .Ctrl('P') => if p.selected > 0 { p.selected -= 1 },
+        .Down | .Ctrl('N') => if p.selected < last { p.selected += 1 },
+        .PageUp => p.selected -= std.num.min(p.page, p.selected),
+        .PageDown => p.selected = std.num.min(p.selected + p.page, last),
+        .Enter => {
+            if !p.marked().is_empty() {
+                p.open_dialog(.Delete, "")
+                return .Stay
+            }
+            if p.current() is .Some(i) { return .Open(p.entries[i].path.clone()) }
+            if p.can_create() { return p.create() }
+        }
+        .Ctrl('D') | .Ctrl('R') | .Ctrl('G') | .Ctrl('T') => {
+            if p.pick_only { return .Stay }
+            if key == .Ctrl('T') { return p.create() }
+            let i = p.current() ?? (return .Stay)
+            let name = p.entries[i].name.clone()
+            if key == .Ctrl('D') {
+                p.entries[i].marked = !p.entries[i].marked
+            } else if key == .Ctrl('R') {
+                p.open_dialog(.Rename, p.date_of(name))
+            } else if p.entries[i].link {
+                p.note = "This one is a link already"
+            } else {
+                p.open_dialog(.Graduate, join_path(p.at.projects, undated(name)))
+            }
+        }
+        _ => {
+            let before = p.query.text()
+            if p.query.key(key) && p.query.text() != before { p.search() }
+        }
+    }
+    .Stay
+}
+
+priv fn Picker.open_dialog(mut p: Picker, mode: Mode, text: str) {
+    p.mode = mode
+    p.field = Input.new(text)
+}
+
+/// The date before a name, or today's.
+priv fn Picker.date_of(p: Picker, name: str) -> str {
+    let n = date_len(name)
+    if n > 0 { name[..n].clone() } else { "${p.at.today}-" }
+}
+
+priv fn Picker.dialog_key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
+    if key == .Esc || key == .Ctrl('C') {
+        p.mode = .List
+        return .Stay
+    }
+    if key != .Enter {
+        p.field.key(key)
+        return .Stay
+    }
+    if p.mode == .Delete {
+        if p.field.text() == "YES" { return .Delete(p.marked()) }
+        p.mode = .List
+        p.note = "Nothing deleted: that takes a YES in capitals"
+        return .Stay
+    }
+    let i = p.current() ?? (return .Stay)
+    if p.mode == .Rename { p.rename(p.entries[i].name.clone()) } else { p.graduate(p.entries[i].path.clone()) }
+}
+
+priv fn Picker.rename(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
+    let to = std.text.join([w.clone() for w in p.field.text().split(" ") if !w.is_empty()], "-")
+    // With only the date there, the rest of the name stays.
+    if to == p.date_of(from) { to = "$to${undated(from)}" }
+    if to == from {
+        p.mode = .List
+        return .Stay
+    }
+    p.note = if to.is_empty() { "Name cannot be empty" }
+        else if to.contains("/") { "Name cannot contain /" }
+        else if to.starts_with(".") { "Name cannot start with a dot, which would hide it" }
+        else if is_taken(p.at.base, to) && std.text.ascii_lower_str(to) != std.text.ascii_lower_str(from) { "Directory exists: $to" }
+        else { "" }
+    if p.note.is_empty() { .Rename { from: from.clone(), to } } else { .Stay }
+}
+
+priv fn Picker.graduate(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
+    let typed = p.field.text().trim()
+    if typed.is_empty() {
+        p.note = "Destination cannot be empty"
+        return .Stay
+    }
+    let to = full_path(typed, p.at.home, p.at.cwd)
+    let parent = dir_name(to)
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(to)
+    p.note = if there.is_some() { "Destination already exists: $to" }
+        else if !is_dir(parent) { "Parent directory does not exist: $parent" }
+        else if is_within(to, from) { "A try cannot move into itself" }
+        else { "" }
+    if p.note.is_empty() { .Graduate { from: from.clone(), to } } else { .Stay }
+}
+
+/// Whether there is a directory, or a link to one.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? (return false)
+    st.kind is .Dir
+}
