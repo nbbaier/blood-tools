@@ -1,0 +1,84 @@
+/// The selector on a real terminal, or on the keys of a test.
+namespace btry
+
+/// How long the rest of a key may take. After that, an escape is the Esc key.
+priv const KEY_WAIT_NS: u64 = 50000000
+
+/// What the tests ask for.
+pub struct Trial {
+    /// Keys in place of a keyboard.
+    pub keys: Option<str> = .None
+    /// Whether to draw one screen and stop.
+    pub once: bool = false
+}
+
+priv fn number(name: str) -> u64 needs { std.sys.Env } { std.num.parse_u64(setting(name)) ?? 0 }
+
+/// The columns and rows of the screen. `TRY_WIDTH` and `TRY_HEIGHT` win over what it says.
+priv fn screen_size() -> (u64, u64) needs { std.sys.Env, std.os.Libc } {
+    let cols: u64 = 80
+    let rows: u64 = 24
+    for fd in [2i32, 0] {
+        let size = std.os.term_winsize(fd) ?? (continue)
+        if size.cols > 0 && size.rows > 0 {
+            cols = size.cols.to_u64()
+            rows = size.rows.to_u64()
+            break
+        }
+    }
+    if number("TRY_WIDTH") > 0 { cols = number("TRY_WIDTH") }
+    if number("TRY_HEIGHT") > 0 { rows = number("TRY_HEIGHT") }
+    (cols, rows)
+}
+
+priv fn Picker.show(mut p: Picker, color: bool) needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let (cols, rows) = screen_size()
+    let screen = p.draw(cols, rows, color)
+    let _r = (try std.sys.Stdio.write_err_bytes("$screen\n")).ok()
+}
+
+priv fn Picker.rehearse(mut p: Picker, trial: Trial, color: bool) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    for key in read_script(trial.keys ?? "") {
+        let choice = p.key(key)
+        if !(choice is .Stay) { return choice }
+        if p.mode != .List { p.show(color) }
+    }
+    if trial.once { p.show(color) }
+    .Cancel
+}
+
+/// Lets the person choose. `.None` if there is no terminal to do it on.
+pub fn Picker.run(mut p: Picker, trial: Trial, color: bool) -> Option<Choice> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    if trial.once || trial.keys.is_some() { return .Some(p.rehearse(trial, color)) }
+    // The shell takes what goes to standard output, so the screen is the other one.
+    let (_cols, rows) = screen_size()
+    let host = terminal.host_open_fds(0, 2, terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: std.num.min(p.height(), rows).to_u16() })
+    if !host.is_tty() {
+        terminal.Host.close(move host)
+        return .None
+    }
+    let choice = p.converse(mut host, color)
+    // The lines go away, and the prompt comes back where they started.
+    host.write("\r\x1b[J\x1b7")
+    host.set_inline_rows(1)
+    terminal.Host.close(move host)
+    let _r = (try std.sys.Stdio.write_err_bytes("\x1b[A")).ok()
+    .Some(choice)
+}
+
+priv fn Picker.converse(mut p: Picker, mut host: terminal.Host, color: bool) -> Choice needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    let keys = Decoder {}
+    let buf: [u8; 1024] = [0; 1024]
+    loop {
+        let (cols, rows) = screen_size()
+        if !host.write(p.draw(cols, rows, color)) { return .Cancel }
+        let wait = if keys.is_empty() { 0 } else { std.perf.now_ns() + KEY_WAIT_NS }
+        let n = host.read(wait, mut buf)
+        if n < 0 { return .Cancel }
+        keys.feed(buf[..n.to_u64()])
+        while keys.next(n == 0) is .Some(key) {
+            let choice = p.key(key)
+            if !(choice is .Stay) { return choice }
+        }
+    }
+}

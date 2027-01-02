@@ -1,0 +1,107 @@
+/// The commands that work without the selector.
+namespace btry
+
+priv fn joined(words: [str]) -> str { std.text.join(words.to_vec(), "-") }
+
+/// The entries that match, in the order of the selector.
+priv fn Program.matches(g: Program, words: [str]) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
+    let p = g.picker(joined(words))
+    [p.entries[i].clone() for i in p.shown]
+}
+
+priv fn Program.best(g: Program, words: [str]) -> Entry needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let found = g.matches(words)
+    if found.is_empty() { fail Stop { why: if words.len() == 0 { "Error: There are no tries yet" } else { "Error: No try found matching '${joined(words)}'" } } }
+    found[0].clone()
+}
+
+priv fn enter(e: Entry) -> Script needs { std.sys.Fs } { open_script(std.sys.Fs.resolve(e.path) ?? e.path) }
+
+fn Program.go(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    if words.len() == 0 { fail Stop { why: "Usage: try go <query>" } }
+    enter(g.best(words)?)
+}
+
+/// The try used last, other than the one that the shell is in.
+fn Program.back(g: Program) -> Script needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let here = std.sys.Fs.resolve(g.cwd) ?? g.cwd
+    for e in g.matches([]) {
+        if !is_within(here, std.sys.Fs.resolve(e.path) ?? e.path) { return enter(e) }
+    }
+    fail Stop { why: "Error: There is no other try" }
+}
+
+fn Program.create(g: Program, words: [str]) -> Script needs { std.sys.Fs } fails { Stop } {
+    if words.len() == 0 { fail Stop { why: "Usage: try new <name>" } }
+    create_script(join_path(g.base, free_name(g.base, g.today, as_name(joined(words))?)))
+}
+
+fn Program.list(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let print: Vec<str> = []
+    for e in g.matches(words) {
+        if g.options.limit is .Some(n) { if print.len() == n { break } }
+        print.push(if g.options.paths { e.path.clone() } else { e.name.clone() })
+    }
+    // Like grep: nothing to say, but not a success.
+    if print.is_empty() { fail Stop { why: "" } }
+    Script { print, nul: g.options.nul }
+}
+
+fn Program.path_of(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    Script { print: [g.best(words)?.path.clone()], nul: g.options.nul }
+}
+
+/// The try that is called `name`, or the only one called that after its date. What these commands
+/// do is too much for a guess.
+priv fn Program.named(g: Program, name: str) -> Entry needs { std.sys.Fs } fails { Stop } {
+    let found: Vec<Entry> = []
+    for e in scan(g.base) {
+        if e.name == name { return e.clone() }
+        if undated(e.name) == name { found.push(e.clone()) }
+    }
+    if found.is_empty() { fail Stop { why: "Error: There is no try called '$name'" } }
+    if found.len() > 1 { fail Stop { why: "Error: More than one try is called '$name':\n  ${std.text.join([e.name.clone() for e in found], "\n  ")}" } }
+    found[0].clone()
+}
+
+fn Program.rename(g: Program, words: [str]) -> Script needs { std.sys.Fs } fails { Stop } {
+    if words.len() < 2 { fail Stop { why: "Usage: try rename <try> <new name>" } }
+    let from = g.named(words[0])?.name.clone()
+    let to = std.text.join([w.clone() for w in std.text.join(words[1..].to_vec(), " ").split(" ") if !w.is_empty()], "-")
+    let date = date_len(from)
+    if date > 0 && date_len(to) == 0 && !to.is_empty() { to = "${from[..date]}$to" }
+    if to == from { fail Stop { why: "Error: It is called that already" } }
+    let problem = name_problem(g.base, from, to)
+    if !problem.is_empty() { fail Stop { why: "Error: $problem" } }
+    rename_script(g.base, from, to, is_worktree(join_path(g.base, from)))
+}
+
+fn Program.remove(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } fails { Stop } {
+    if words.len() == 0 { fail Stop { why: "Usage: try remove <try>..." } }
+    let p = g.picker("")
+    for word in words {
+        let name = g.named(word)?.name.clone()
+        for i in 0..p.entries.len() { if p.entries[i].name == name { p.entries[i].marked = true } }
+    }
+    p.mode = .Delete
+    p.delete_only = true
+    match g.ask(mut p)? {
+        .Delete { names } => delete_script(g.base, names, g.cwd),
+        _ => fail Stop { why: "Cancelled." },
+    }
+}
+
+/// Moves a try to the projects, to a new place, or into a directory there is.
+fn Program.promote(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    if words.len() == 0 || words.len() > 2 { fail Stop { why: "Usage: try promote <try> [place]" } }
+    let e = g.named(words[0])?
+    if e.link { fail Stop { why: "Error: ${e.name} is a link already" } }
+    let to = join_path(g.picker("").at.projects, undated(e.name))
+    if words.len() == 2 {
+        to = full_path(words[1], g.home, g.cwd)
+        if is_dir(to) { to = join_path(to, undated(e.name)) }
+    }
+    let problem = place_problem(e.path, to)
+    if !problem.is_empty() { fail Stop { why: "Error: $problem" } }
+    promote_script(e.path, to, is_worktree(e.path))
+}

@@ -1,0 +1,160 @@
+namespace btry
+
+priv fn try_of(name: str, touched: i64) -> Entry { Entry { name: name.clone(), path: "/t/$name", touched } }
+
+/// A selector with three tries. Its directory does not exist, so no name is taken.
+priv fn picker(query: str) -> Picker {
+    let at = Setting { base: "/no-such-dir/t", home: "/h", cwd: "/", projects: "/", projects_from: "Here.", today: "2026-01-02", now: 1000000 }
+    let entries = [try_of("2025-01-01-alpha", 999990), try_of("beta", 900000), try_of("2025-03-03-gamma", 100000)].to_vec()
+    let p = Picker { at, entries, query: Input.new(query) }
+    p.search()
+    p
+}
+
+priv fn Picker.press(mut p: Picker, keys: str) -> str needs { std.sys.Fs } {
+    for key in read_script(keys) {
+        match p.key(key) {
+            .Stay => (),
+            .Cancel => return "cancel",
+            .Open { path } => return "open $path",
+            .Create { name } => return "create $name",
+            .Delete { names } => return "delete ${std.text.join(names, " ")}",
+            .Rename { from, to } => return "rename $from $to",
+            .Promote { from, to } => return "promote $from $to",
+        }
+    }
+    "stay"
+}
+
+/// What pressing `keys` in a new selector comes to.
+priv fn pressed(query: str, keys: str) -> str needs { std.sys.Fs } {
+    let p = picker(query)
+    p.press(keys)
+}
+
+test "keys" {
+    let keys = read_script("ab,CTRL-R,enter,TYPE=x y,\x1b[B,\x1b")
+    assert keys.len() == 9
+    assert keys[2] == .Ctrl('R')
+    assert keys[3] == .Enter
+    assert keys[7] == .Down
+    assert keys[8] == .Esc
+}
+
+test "keys that come in pieces" {
+    let d = Decoder {}
+    d.feed([27])
+    assert d.next(false) == .None
+    d.feed(['[', 'A', 0xc3])
+    assert d.next(false) == .Some(.Up)
+    assert d.next(false) == .None
+    d.feed([0xb1])
+    assert d.next(false) == .Some(.Char(std.text.Char(0xf1)))
+}
+
+test "a line break in pasted text is not Enter" {
+    let d = Decoder {}
+    let text = "\x1b[200~a\rb\x1b[201~\r"
+    d.feed(text)
+    let enters: u64 = 0
+    while d.next(false) is .Some(key) { if key == .Enter { enters += 1 } }
+    assert enters == 1
+}
+
+test "typing" {
+    let i = Input.new("one two")
+    i.key(.Ctrl('W'))
+    assert i.text() == "one "
+    i.key(.Home)
+    i.key(.Delete)
+    assert i.text() == "ne "
+    i.key(.Ctrl('K'))
+    assert i.is_empty()
+}
+
+test "what fits best comes first" {
+    let e = try_of("2025-01-01-alpha", 0)
+    assert e.rank("alp", 0)
+    assert e.hits == [11, 12, 13]
+    assert e.rank("2025 alp", 0)
+    assert !e.rank("alx", 0)
+    // A time that is yet to come is as good as now.
+    let late = try_of("a", 5000)
+    assert late.rank("", 0)
+    assert late.score == 3.0
+}
+
+test "choosing" {
+    provide { std.sys.Host } {
+        assert pressed("", "ENTER") == "open /t/2025-01-01-alpha"
+        assert pressed("", "DOWN,ENTER") == "open /t/beta"
+        assert pressed("bet", "ENTER") == "open /t/beta"
+        assert pressed("", "ESC") == "cancel"
+    }
+}
+
+test "creating" {
+    provide { std.sys.Host } {
+        assert pressed("", "new thing,ENTER") == "create 2026-01-02-new-thing"
+        assert pressed("", "beta,CTRL-T") == "create 2026-01-02-beta"
+        assert pressed("", "a;,ENTER") == "stay"
+        assert pressed("", "CTRL-T") == "stay"
+    }
+}
+
+test "deleting takes a YES, and what is out of sight is deleted too" {
+    provide { std.sys.Host } {
+        assert pressed("", "CTRL-D,DOWN,CTRL-D,gam,ENTER,YES,ENTER") == "delete 2025-01-01-alpha beta"
+        assert pressed("", "CTRL-D,ENTER,yes,ENTER") == "stay"
+        assert pressed("", "CTRL-D,ESC,ENTER") == "open /t/2025-01-01-alpha"
+    }
+}
+
+test "renaming" {
+    provide { std.sys.Host } {
+        assert pressed("", "CTRL-R,new name,ENTER") == "rename 2025-01-01-alpha 2025-01-01-new-name"
+        assert pressed("bet", "CTRL-R,ENTER") == "rename beta 2026-01-02-beta"
+        assert pressed("", "CTRL-R,a/b,ENTER") == "stay"
+        assert pressed("", "CTRL-R,CTRL-U,.x,ENTER") == "stay"
+        assert pressed("", "CTRL-R,ENTER,ESC") == "cancel"
+    }
+}
+
+test "promoting asks where to" {
+    provide { std.sys.Host } {
+        assert pressed("", "CTRL-P,CTRL-U,/btry-test-x,ENTER") == "promote /t/2025-01-01-alpha /btry-test-x"
+        assert pressed("", "CTRL-P,CTRL-U,/no-such-dir/x,ENTER") == "stay"
+    }
+}
+
+test "a selector for picking changes nothing" {
+    provide { std.sys.Host } {
+        let p = picker("")
+        p.pick_only = true
+        assert p.press("CTRL-D,CTRL-R,CTRL-P,CTRL-T,zzz,ENTER") == "stay"
+    }
+}
+
+test "every screen fits, at any size" {
+    provide { std.sys.Host } {
+        for keys in ["", "zz", "CTRL-D", "CTRL-D,ENTER", "CTRL-R", "CTRL-P"] {
+            for rows in [1u64, 5, 9, 24] {
+                for cols in [1u64, 7, 30, 100] {
+                    let p = picker("")
+                    p.press(keys)
+                    let n: u64 = 0
+                    for _l in p.draw(cols, rows, true).split("\r\n") { n += 1 }
+                    assert n <= rows
+                }
+            }
+        }
+    }
+}
+
+test "long names are cut, and nothing in a name reaches the terminal" {
+    let p = picker("")
+    p.entries[0].name = "a\x1b[2Jbcdefghijklmnopqrstuvwxyz"
+    let screen = p.draw(20, 24, false)
+    assert screen.contains("a?[2Jbc")
+    assert screen.contains("…\r\n")
+}

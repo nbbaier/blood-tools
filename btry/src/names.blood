@@ -1,0 +1,174 @@
+/// What tries are called: dates, safe names, and names taken from repository addresses.
+namespace btry
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_word(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Length of the `YYYY-MM-DD-` that a name starts with, or 0.
+pub fn date_len(name: str) -> u64 {
+    if name.len() < 11 { return 0 }
+    for i in 0..11u64 {
+        let dash = i == 4 || i == 7 || i == 10
+        if dash && name.byte(i) != '-' { return 0 }
+        if !dash && !is_digit(name.byte(i)) { return 0 }
+    }
+    11
+}
+
+/// A name without the date before it.
+pub fn undated(name: str) -> str {
+    let from = date_len(name)
+    if from < name.len() { name[from..].clone() } else { name.clone() }
+}
+
+/// The name of a copy starts from: no date before it, and none after it.
+pub fn stem_of(name: str) -> str {
+    let stem = undated(name)
+    if stem.len() > 11 {
+        let at = stem.len() - 11
+        if stem.is_char_boundary(at) && date_len("${stem[at + 1..]}-") > 0 && stem.byte(at) == '-' { return stem[..at].clone() }
+    }
+    stem
+}
+
+/// Text as a directory name: spaces turn into dashes, and there is one dash at a time.
+/// `.None` if it holds something that has no place in a name.
+pub fn clean_name(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for c in bytes {
+        if c == ' ' || c == '\t' || c == '-' {
+            if out.len() > 0 && out.view_of()[out.len() - 1] != '-' { out.push_byte('-') }
+        } else if is_word(c) || c == '_' || c == '.' || c >= 128 {
+            out.push_byte(c)
+        } else {
+            return .None
+        }
+    }
+    let name = (try out.to_str()).ok() ?? (return .None)
+    if name.ends_with("-") { name = name[..name.len() - 1].clone() }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+pub fn join_path(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// Whether `path` is `dir` or below it.
+pub fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with(join_path(dir, "")) }
+
+/// The part after the last slash.
+pub fn base_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..].clone()
+}
+
+pub fn dir_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at <= 1 { "/" } else { path[..at - 1].clone() }
+}
+
+/// A path from the root: `~` is the home directory, and the rest hangs below `cwd`.
+pub fn full_path(path: str, home: str, cwd: str) -> str {
+    let out = path.clone()
+    if path == "~" { out = home.clone() }
+    if path.starts_with("~/") { out = join_path(home, path[2..]) }
+    if !out.starts_with("/") { out = join_path(cwd, out) }
+    std.path.normalize(out)
+}
+
+/// Whether an argument is the address of a repository rather than something to search for.
+pub fn is_url(arg: str) -> bool {
+    for start in ["https://", "http://", "ssh://", "git@"] { if arg.starts_with(start) { return true } }
+    arg.ends_with(".git") && (arg.contains("/") || arg.contains(":"))
+}
+
+/// What to clone, and what to call it.
+pub struct Source {
+    pub url: str
+    pub owner: str
+    pub repo: str
+    /// A GitHub pull request to check out.
+    pub pull: str = ""
+}
+
+priv fn segments(path: str) -> Vec<str> { [p.clone() for p in path.split("/") if !p.is_empty()] }
+
+priv fn cut_git(name: str) -> str { if name.ends_with(".git") { name[..name.len() - 4].clone() } else { name.clone() } }
+
+/// Reads `https://host/owner/repo`, `ssh://git@host:port/owner/repo`, `user@host:path/to/repo`
+/// and paths. A GitHub address may go on after the repository, as one of a pull request does.
+pub fn parse_url(url: str) -> Option<Source> {
+    let host = ""
+    let login = "git"
+    let path = url.clone()
+    let scheme = url.find("://") ?? url.len()
+    if scheme < url.len() {
+        let rest: str = url[scheme + 3..].clone()
+        let slash = rest.find("/") ?? (return .None)
+        host = rest[..slash].clone()
+        path = rest[slash..].clone()
+    } else {
+        let colon = url.find(":") ?? url.len()
+        let slash = url.find("/") ?? url.len()
+        if colon < slash {
+            let who: str = url[..colon].clone()
+            path = url[colon + 1..].clone()
+            let at = who.find("@") ?? who.len()
+            if at < who.len() { login = who[..at].clone() }
+            host = "scp"
+        } else if slash == url.len() {
+            return .None
+        }
+    }
+    let parts = segments(path)
+    if parts.len() == 0 { return .None }
+    let last = cut_git(parts[parts.len() - 1])
+    if last.is_empty() { return .None }
+    if (host == "github.com" || host == "www.github.com") && parts.len() >= 2 {
+        let owner = parts[0].clone()
+        let repo = cut_git(parts[1])
+        let number: Option<u64> = try std.num.parse_u64(if parts.len() > 3 { parts[3] } else { "" })
+        if number.is_some() && parts[2] == "pull" {
+            return .Some(Source { url: "https://github.com/$owner/$repo.git", owner, repo, pull: parts[3].clone() })
+        }
+        return .Some(Source { url: url.clone(), owner, repo })
+    }
+    let owner = if login != "git" { login } else if parts.len() >= 2 {
+        // A path on this machine says little at its start.
+        if host.is_empty() { parts[parts.len() - 2].clone() } else { parts[0].clone() }
+    } else { "" }
+    .Some(Source { url: url.clone(), owner, repo: last })
+}
+
+/// Whether `base` has something by this name.
+pub fn is_taken(base: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(join_path(base, name)) ?? false }
+
+/// `today-name`, or the next free name after it: `demo2` follows `demo1`, and `demo-2` follows `demo`.
+pub fn free_name(base: str, today: str, name: str) -> str needs { std.sys.Fs } {
+    let first = "$today-$name"
+    if !is_taken(base, first) { return first }
+    let at = name.len()
+    while at > 0 && is_digit(name.byte(at - 1)) { at -= 1 }
+    let n: u64 = 2
+    let stem = "$first-"
+    if at < name.len() && name.len() - at < 18 {
+        n = (std.num.parse_u64(name[at..]) ?? 1) + 1
+        stem = "$today-${name[..at]}"
+    }
+    while is_taken(base, "$stem$n") { n += 1 }
+    "$stem$n"
+}
+
+/// Like [[free_name]], but always with `-2`, `-3` and so on, as copies are numbered.
+pub fn copy_name(base: str, today: str, source: str) -> str needs { std.sys.Fs } {
+    let first = "$today-${stem_of(source)}"
+    let name = first.clone()
+    let n: u64 = 2
+    while is_taken(base, name) {
+        name = "$first-$n"
+        n += 1
+    }
+    name
+}

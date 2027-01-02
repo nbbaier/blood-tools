@@ -1,0 +1,234 @@
+/// The state of the selector, and what each key does to it. Nothing here draws or reads keys.
+namespace btry
+
+@derive(Copy, Eq, Show)
+pub enum Mode { List, Delete, Rename, Promote }
+
+/// What the selector was closed with.
+pub enum Choice {
+    /// Nothing yet.
+    Stay
+    Cancel
+    Open { path: str }
+    Create { name: str }
+    Delete { names: Vec<str> }
+    Rename { from: str, to: str }
+    Promote { from: str, to: str }
+}
+
+/// Where the selector is, and when.
+pub struct Setting {
+    pub base: str
+    pub home: str
+    pub cwd: str
+    /// Where a try goes when it is promoted, and how that was decided.
+    pub projects: str
+    pub projects_from: str
+    /// `YYYY-MM-DD`.
+    pub today: str
+    /// Seconds since 1970.
+    pub now: i64
+}
+
+pub struct Picker {
+    pub at: Setting
+    pub title: str = "try"
+    /// Only for choosing a try there is.
+    pub pick_only: bool = false
+    /// Only for deleting what is marked already.
+    pub delete_only: bool = false
+    pub entries: Vec<Entry> = []
+    /// Which entries match, best first.
+    pub shown: Vec<u64> = []
+    /// A place in `shown`, or the row after it, which creates a try.
+    pub selected: u64 = 0
+    /// The first line of the list that is on the screen, and how many lines there are.
+    pub top: u64 = 0
+    pub page: u64 = 10
+    pub query: Input = Input {}
+    pub mode: Mode = .List
+    /// The answer that a dialog is asking for.
+    pub field: Input = Input {}
+    /// What went wrong, for the person to read.
+    pub note: str = ""
+}
+
+pub fn Picker.new(move at: Setting, query: str) -> Picker needs { std.sys.Fs } {
+    let entries = scan(at.base)
+    let p = Picker { at, entries, query: Input.new(query) }
+    p.search()
+    p
+}
+
+/// Finds and sorts the entries for the query.
+pub fn Picker.search(mut p: Picker) {
+    let query = p.query.text()
+    let found: Vec<(f32, u64, i64)> = []
+    for i in 0..p.entries.len() {
+        if p.entries[i].rank(query, p.at.now) { found.push((p.entries[i].score, i, p.entries[i].stamp)) }
+    }
+    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { b.2.cmp(a.2) } }
+    p.shown = [f.1 for f in found]
+    p.selected = 0
+    p.top = 0
+}
+
+pub fn Picker.can_create(p: Picker) -> bool { !p.pick_only && !p.query.is_empty() }
+
+/// The entry under the arrow.
+pub fn Picker.current(p: Picker) -> Option<u64> {
+    if p.selected < p.shown.len() { .Some(p.shown[p.selected]) } else { .None }
+}
+
+pub fn Picker.marked(p: Picker) -> Vec<str> { [e.name.clone() for e in p.entries if e.marked] }
+
+/// The name for a try called what was typed.
+pub fn Picker.new_name(p: Picker) -> Option<str> {
+    let name = clean_name(p.query.text()) ?? (return .None)
+    .Some("${p.at.today}-$name")
+}
+
+priv fn Picker.create(mut p: Picker) -> Choice {
+    if p.query.is_empty() {
+        p.note = "Type a name first"
+        return .Stay
+    }
+    if p.new_name() is .Some(name) { return .Create(name) }
+    p.note = "A name can have letters, digits, dots, dashes and underscores"
+    .Stay
+}
+
+pub fn Picker.key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
+    if key == .Resize || key == .Other { return .Stay }
+    p.note = ""
+    if p.mode != .List { return p.dialog_key(key) }
+    let rows = p.shown.len() + (if p.can_create() { 1 } else { 0 })
+    let last = if rows > 0 { rows - 1 } else { 0 }
+    match key {
+        .Esc | .Ctrl('C') => {
+            if p.marked().is_empty() { return .Cancel }
+            for i in 0..p.entries.len() { p.entries[i].marked = false }
+        }
+        .Up => if p.selected > 0 { p.selected -= 1 },
+        .Down => if p.selected < last { p.selected += 1 },
+        .PageUp => p.selected -= std.num.min(p.page, p.selected),
+        .PageDown => p.selected = std.num.min(p.selected + p.page, last),
+        .Enter => {
+            if !p.marked().is_empty() {
+                p.open_dialog(.Delete, "")
+                return .Stay
+            }
+            if p.current() is .Some(i) { return .Open(p.entries[i].path.clone()) }
+            if p.can_create() { return p.create() }
+        }
+        .Ctrl('D') | .Ctrl('R') | .Ctrl('P') | .Ctrl('T') => {
+            if p.pick_only { return .Stay }
+            if key == .Ctrl('T') { return p.create() }
+            let i = p.current() ?? (return .Stay)
+            let name = p.entries[i].name.clone()
+            if key == .Ctrl('D') {
+                p.entries[i].marked = !p.entries[i].marked
+            } else if key == .Ctrl('R') {
+                p.open_dialog(.Rename, p.date_of(name))
+            } else if p.entries[i].link {
+                p.note = "This one is a link already"
+            } else {
+                p.open_dialog(.Promote, join_path(p.at.projects, undated(name)))
+            }
+        }
+        _ => {
+            let before = p.query.text()
+            if p.query.key(key) && p.query.text() != before { p.search() }
+        }
+    }
+    .Stay
+}
+
+priv fn Picker.open_dialog(mut p: Picker, mode: Mode, text: str) {
+    p.mode = mode
+    p.field = Input.new(text)
+}
+
+/// The date before a name, or today's.
+priv fn Picker.date_of(p: Picker, name: str) -> str {
+    let n = date_len(name)
+    if n > 0 { name[..n].clone() } else { "${p.at.today}-" }
+}
+
+priv fn Picker.dialog_key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
+    if key == .Esc || key == .Ctrl('C') {
+        if p.delete_only { return .Cancel }
+        p.mode = .List
+        return .Stay
+    }
+    if key != .Enter {
+        p.field.key(key)
+        return .Stay
+    }
+    if p.mode == .Delete {
+        if p.field.text() == "YES" { return .Delete(p.marked()) }
+        if !p.delete_only { p.mode = .List }
+        p.note = "Nothing deleted: that takes a YES in capitals"
+        return .Stay
+    }
+    let i = p.current() ?? (return .Stay)
+    if p.mode == .Rename { p.rename(p.entries[i].name.clone()) } else { p.promote(p.entries[i].path.clone()) }
+}
+
+/// Why a try can't be renamed from `from` to `to`, or `""` if it can.
+pub fn name_problem(base: str, from: str, to: str) -> str needs { std.sys.Fs } {
+    if to.is_empty() { return "Name cannot be empty" }
+    if to.contains("/") { return "Name cannot contain /" }
+    if to.starts_with(".") { return "Name cannot start with a dot, which would hide it" }
+    // Where case doesn't count, a name with other capitals is the same directory.
+    if is_taken(base, to) && !is_same(join_path(base, from), join_path(base, to)) { return "Directory exists: $to" }
+    ""
+}
+
+/// Whether two paths are names of one thing. A link isn't the same as what it leads to.
+priv fn is_same(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.lstat(a) ?? (return false)
+    let y = std.sys.Fs.lstat(b) ?? (return false)
+    let id = x.file_id() ?? (return false)
+    let other = y.file_id() ?? (return false)
+    id == other
+}
+
+/// Why the try in `from` can't move to `to`, or `""` if it can.
+pub fn place_problem(from: str, to: str) -> str needs { std.sys.Fs } {
+    let parent = dir_name(to)
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(to)
+    if there.is_some() { return "Destination already exists: $to" }
+    if !is_dir(parent) { return "Parent directory does not exist: $parent" }
+    if is_within(to, from) { return "A try cannot move into itself" }
+    ""
+}
+
+priv fn Picker.rename(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
+    let to = std.text.join([w.clone() for w in p.field.text().split(" ") if !w.is_empty()], "-")
+    // With only the date there, the rest of the name stays.
+    if to == p.date_of(from) { to = "$to${undated(from)}" }
+    if to == from {
+        p.mode = .List
+        return .Stay
+    }
+    p.note = name_problem(p.at.base, from, to)
+    if p.note.is_empty() { .Rename { from: from.clone(), to } } else { .Stay }
+}
+
+priv fn Picker.promote(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
+    let typed = p.field.text().trim()
+    if typed.is_empty() {
+        p.note = "Destination cannot be empty"
+        return .Stay
+    }
+    let to = full_path(typed, p.at.home, p.at.cwd)
+    p.note = place_problem(from, to)
+    if p.note.is_empty() { .Promote { from: from.clone(), to } } else { .Stay }
+}
+
+/// Whether there is a directory, or a link to one.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? (return false)
+    st.kind is .Dir
+}

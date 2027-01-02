@@ -1,0 +1,76 @@
+2025-08-08-q\';touch HACKED;'
+2025-07-07-back\
+2025-06-06-it's;touch HACKED
+2025-05-05-$(touch HACKED)
+plain
+2024-03-03-beta
+2025-02-02-beta
+2025-01-01-alpha
+rc 0
+2025-08-08-q\';touch HACKED;'|2025-07-07-back\|2025-06-06-it's;touch HACKED|2025-05-05-$(touch HACKED)|plain|2024-03-03-beta|2025-02-02-beta|2025-01-01-alpha|
+@/t/2024-03-03-beta
+rc 1
+--limit needs a number
+rc 1
+@/t/2025-01-01-alpha
+@/t/2025-01-01-alpha
+@/t/2025-01-01-alpha
+Usage: try go <query>
+rc 1
+Error: No try found matching 'zzqq'
+rc 1
+@/t/plain
+@/t/2025-01-01-alpha
+@/t/2025-01-01-alpha
+@/t/plain
+@/t/plain
+@/t/2025-01-01-alpha
+@/t/2025-01-01-alpha
+@/t/TODAY-two-words
+@/t/TODAY-two-words-2
+Error: 'a;b' has something in it that a name can't have
+rc 1
+Error: More than one try is called 'beta':
+  2024-03-03-beta
+  2025-02-02-beta
+rc 1
+@/t/2025-01-01-omega-y
+@/t/2025-01-01-omega-y
+@/t/2025-02-02-other
+@/t/2025-02-02-omega-y
+@/t/2025-02-02-omega-y
+Error: Directory exists: 2024-03-03-beta
+rc 1
+Error: More than one try is called 'omega-y':
+  2025-01-01-omega-y
+  2025-02-02-omega-y
+rc 1
+Promoted: plain → @/proj/plain
+@/proj/plain
+@/proj/plain
+Error: plain is a link already
+rc 1
+Promoted: 2025-01-01-omega-y → @/omega-y
+@/omega-y
+@/omega-y
+Error: There is no try called 'nope'
+rc 1
+Cancelled.
+rc 1
+Cancelled.
+rc 1
+@/t/TODAY-moved
+worktree @/repo
+worktree @/t/TODAY-moved
+rc 128
+2024-03-03-beta
+2025-01-01-omega-y
+2025-02-02-omega-y
+2025-05-05-$(touch HACKED)
+2025-06-06-it's;touch HACKED
+2025-07-07-back\
+2025-08-08-q\';touch HACKED;'
+TODAY-moved
+TODAY-two-words
+TODAY-two-words-2
+plain

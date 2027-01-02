@@ -1,0 +1,53 @@
+namespace btry
+
+test "quoting" {
+    assert quote("a b") == "'a b'"
+    assert quote("it's $$x") == "'it'\"'\"'s $$x'"
+}
+
+test "a script" {
+    let text = open_script("/t/a").text([])
+    assert text == "# if you can read this, you didn't launch try from an alias. run try --help.\ntouch '/t/a' && \\\n  cd '/t/a' && \\\n  printf '%s\\n' '/t/a'\n"
+}
+
+test "names that look like options are not" {
+    assert delete_script("/t", ["-x"], "/w").steps[1].starts_with("test -d './-x' && ")
+    assert rename_script("/t", "-a", "b", false).steps[1] == "mv './-a' 'b'"
+}
+
+test "a pull request" {
+    let from = parse_url("https://github.com/me/tool/pull/12") ?? Source { url: "", owner: "", repo: "" }
+    let steps = clone_script(from, "/t/x").steps
+    assert steps[0] == "git clone 'https://github.com/me/tool.git' '/t/x'"
+    assert steps[1] == "git -C '/t/x' fetch origin 'pull/12/head'"
+    assert steps[2] == "git -C '/t/x' checkout --detach FETCH_HEAD"
+}
+
+test "a step that may fail doesn't hide that another did" {
+    assert open_script("/t/a").text(["x || true"]).ends_with(" && \\\n  eval 'x || true'\n")
+    assert delete_script("/t", ["a"], "/w").steps[2].starts_with("eval ")
+}
+
+test "git hears of a renamed worktree" {
+    assert rename_script("/t", "a", "b", false).steps.len() == 2
+    assert rename_script("/t", "a", "b", true).steps[2].contains("worktree repair")
+}
+
+test "promoting" {
+    assert promote_script("/t/a", "/p/a", false).steps[0] == "mv '/t/a' '/p/a'"
+    assert promote_script("/t/a", "/p/a", true).steps[1] == "git worktree move '/t/a' '/p/a'"
+}
+
+test "the path is fixed only if it was given" {
+    assert init_script(false, "/b", .Some("/t")).contains("exec --path '/t' \"$$@\"")
+    assert init_script(false, "/b", .None).contains("\"$${TRY_PATH:-$$HOME/src/tries}\"")
+    assert init_script(true, "/b", .None).contains("set -q TRY_PATH")
+}
+
+test "what is printed reaches the shell as words" {
+    assert quote("a\\b") == "'a'\"\\\\\"'b'"
+    let text = Script { print: ["a", "$$(b)"] }.text([])
+    assert text.ends_with("run try --help.\nprintf '%s\\n' 'a' '$$(b)'\n")
+    let ended = Script { print: ["a"], nul: true }.text([])
+    assert ended.ends_with("printf '%s\\0' 'a'\n")
+}
