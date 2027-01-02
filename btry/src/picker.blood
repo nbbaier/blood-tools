@@ -32,7 +32,7 @@ pub struct Setting {
 
 pub struct Picker {
     pub at: Setting
-    pub title: str = "🏠 Try Directory Selection"
+    pub title: str = "try"
     /// Only for choosing a try there is.
     pub pick_only: bool = false
     pub entries: Vec<Entry> = []
@@ -40,7 +40,7 @@ pub struct Picker {
     pub shown: Vec<u64> = []
     /// A place in `shown`, or the row after it, which creates a try.
     pub selected: u64 = 0
-    /// The first line of the list that is on the screen, and how many are.
+    /// The first line of the list that is on the screen, and how many lines there are.
     pub top: u64 = 0
     pub page: u64 = 10
     pub query: Input = Input {}

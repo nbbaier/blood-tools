@@ -51,13 +51,18 @@ priv fn Picker.rehearse(mut p: Picker, trial: Trial, color: bool) -> Choice need
 pub fn Picker.run(mut p: Picker, trial: Trial, color: bool) -> Option<Choice> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
     if trial.once || trial.keys.is_some() { return .Some(p.rehearse(trial, color)) }
     // The shell takes what goes to standard output, so the screen is the other one.
-    let host = terminal.host_open_fds(0, 2, terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let (_cols, rows) = screen_size()
+    let host = terminal.host_open_fds(0, 2, terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: std.num.min(p.height(), rows).to_u16() })
     if !host.is_tty() {
         terminal.Host.close(move host)
         return .None
     }
     let choice = p.converse(mut host, color)
+    // The lines go away, and the prompt comes back where they started.
+    host.write("\r\x1b[J\x1b7")
+    host.set_inline_rows(1)
     terminal.Host.close(move host)
+    let _r = (try std.sys.Stdio.write_err_bytes("\x1b[A")).ok()
     .Some(choice)
 }
 

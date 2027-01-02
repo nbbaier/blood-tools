@@ -1,4 +1,5 @@
-/// What the selector looks like. A screen is one piece of text, sent at once so that it can't flicker.
+/// What the selector looks like: a few lines below the prompt, with what is typed on the first.
+/// A screen is one piece of text, sent at once so that it can't flicker.
 namespace btry
 
 const TITLE: str = "\x1b[1m\x1b[38;5;214m"
@@ -10,20 +11,20 @@ const SELECTED: str = "\x1b[48;5;237m\x1b[38;5;255m"
 const DANGER: str = "\x1b[48;5;52m\x1b[38;5;255m"
 const RESET: str = "\x1b[0m"
 
-/// Where names start. Terminals don't agree on how wide the icons before them are.
-priv const NAME_COLUMN: u64 = 6
+/// Lines that aren't part of the list: what is typed, the keys, and a rule next to each.
+priv const AROUND: u64 = 4
 
-/// Some text in one style.
-pub struct Span {
-    pub style: str
-    pub text: str
-    /// The column to go to first, counted from 1.
-    pub column: u64 = 0
-}
+/// The columns where the marker, the symbol and the name of a try start, counted from 0.
+priv const MARKER_AT: u64 = 1
+priv const SYMBOL_AT: u64 = 3
+priv const NAME_AT: u64 = 5
 
-priv fn plain(text: str) -> Span { Span { style: "", text: text.clone() } }
+priv const DATE_WIDTH: u64 = 10
+priv const AGO_WIDTH: u64 = 8
 
-priv fn dark(text: str) -> Span { Span { style: DARK, text: text.clone() } }
+/// Widths from which there is room for the last use, and for a column of dates.
+priv const AGO_FROM: u64 = 34
+priv const DATE_FROM: u64 = 50
 
 /// Text in which nothing can steer the terminal.
 pub fn printable(text: str) -> str {
@@ -46,220 +47,257 @@ priv fn fit(text: str, width: u64) -> str {
     out
 }
 
+/// Like [[fit]], but what is cut ends in `…`.
+priv fn shorten(text: str, width: u64) -> str {
+    if std.text.str_width(text) <= width { return text.clone() }
+    if width == 0 { "" } else { "${fit(text, width - 1)}…" }
+}
+
 pub struct Frame {
-    priv out: str = "\x1b[?25l\x1b[H"
+    priv out: str = ""
+    /// The width of a line. It is one less than the terminal's, since some wrap in the last column.
     pub cols: u64
     pub rows: u64
     pub color: bool
+    /// How many lines there are, and the column after what is on the last one.
     priv row: u64 = 0
-    /// Where the cursor belongs, counted from 1.
-    priv cursor_row: u64 = 1
-    priv cursor_column: u64 = 1
+    priv at: u64 = 0
+    priv base: str = ""
+    /// The column of the cursor on the first line.
+    priv cursor: u64 = 0
 }
 
-/// Adds a line, on a background of `base`. If it is too long it ends in `…`, and if there isn't
-/// room for `right` as well that is left out.
-pub fn Frame.line(mut f: Frame, spans: Vec<Span>, right: str, base: str) {
-    if f.row == f.rows { return }
-    if f.row > 0 { f.out.push("\r\n") }
+/// Starts a line on a background of `base`.
+priv fn Frame.line(mut f: Frame, base: str) {
+    if f.row > 0 {
+        if f.color { f.out.push(RESET) }
+        f.out.push("\r\n")
+    }
     f.row += 1
-    if f.color { f.out.push(base) }
+    f.at = 0
+    f.base = if f.color { base.clone() } else { "" }
+    f.out.push(f.base)
     f.out.push("\x1b[K")
-    let total: u64 = 0
-    for s in spans { total += std.text.str_width(s.text) }
-    let cut = total > f.cols
-    let left = if cut { f.cols - 1 } else { f.cols }
-    for s in spans {
-        if s.column > 0 && s.column <= f.cols { f.out.push("\x1b[${s.column}G") }
-        let text = fit(s.text, left)
-        left -= std.text.str_width(text)
-        f.styled(s.style, text, base)
-        if text.len() < s.text.len() { break }
+}
+
+/// Goes on to a column. That is said as well, since terminals don't agree on the width of all text.
+priv fn Frame.to(mut f: Frame, column: u64) {
+    if column <= f.at || column >= f.cols { return }
+    f.out.push(std.text.repeat(" ", column - f.at))
+    f.out.push("\x1b[${column + 1}G")
+    f.at = column
+}
+
+priv fn Frame.put(mut f: Frame, style: str, text: str) {
+    let short = shorten(printable(text), f.cols - f.at)
+    if short.is_empty() { return }
+    f.at += std.text.str_width(short)
+    if f.color && !style.is_empty() {
+        f.out.push(style)
+        f.out.push(short)
+        f.out.push(RESET)
+        f.out.push(f.base)
+    } else {
+        f.out.push(short)
     }
-    if cut { f.out.push("…") }
+}
+
+priv fn Frame.rule(mut f: Frame) {
+    f.line("")
+    f.put(DARK, std.text.repeat("─", f.cols))
+}
+
+/// The first line: what this is about, what is typed, and something at the end.
+priv fn Frame.input(mut f: Frame, title: str, input: Input, hint: str, right: str) {
+    f.line("")
+    f.to(1)
+    f.put(TITLE, title)
+    f.put(TITLE, " / ")
     let size = std.text.str_width(right)
-    if size > 0 && total + size + 2 <= f.cols {
-        f.out.push(std.text.repeat(" ", f.cols - total - size))
-        f.out.push("\x1b[${f.cols - size + 1}G")
-        f.styled(DARK, right, base)
-    }
-    if f.color { f.out.push(RESET) }
-}
-
-priv fn Frame.styled(mut f: Frame, style: str, text: str, base: str) {
-    if text.is_empty() { return }
-    if !f.color || style.is_empty() {
-        f.out.push(text)
-        return
-    }
-    f.out.push(style)
-    f.out.push(text)
-    f.out.push(RESET)
-    f.out.push(base)
-}
-
-priv fn Frame.blank(mut f: Frame) { f.line([], "", "") }
-
-priv fn Frame.rule(mut f: Frame) { f.line([dark(std.text.repeat("─", f.cols))], "", "") }
-
-/// A line to type on. A long text moves along so that the cursor stays in sight.
-priv fn Frame.input(mut f: Frame, move label: Vec<Span>, input: Input, hint: str) {
-    let start: u64 = 0
-    for s in label { start += std.text.str_width(s.text) }
-    let room = if f.cols > start + 1 { f.cols - start - 1 } else { 1 }
+    let end = if size > 0 && f.at + size + 20 < f.cols { f.cols - size - 1 } else { f.cols }
+    // A long text moves along so that the cursor stays in sight.
+    let room = if end > f.at + 1 { end - f.at - 1 } else { 0 }
     let from: u64 = 0
     let before = printable(text_of(input.chars.view_of()[..input.cursor]))
-    while std.text.str_width(before) > room {
+    while from < input.cursor && std.text.str_width(before) > room {
         from += 1
         before = printable(text_of(input.chars.view_of()[from..input.cursor]))
     }
-    f.cursor_row = f.row + 1
-    f.cursor_column = std.num.min(start + std.text.str_width(before) + 1, f.cols)
+    f.cursor = std.num.min(f.at + std.text.str_width(before), f.cols)
     let rest = printable(text_of(input.chars.view_of()[input.cursor..]))
-    label.push(plain("$before${fit(rest, room - std.num.min(std.text.str_width(before), room))}"))
-    if input.is_empty() { label.push(dark(fit(printable(hint), room))) }
-    f.line(label, "", "")
+    f.put("", fit("$before$rest", room))
+    if input.is_empty() { f.put(DARK, shorten(hint, room)) }
+    if end < f.cols {
+        f.to(end)
+        f.put(DARK, right)
+    }
 }
 
-/// The whole screen, ready to send.
-priv fn Frame.done(f: Frame) -> str { "${f.out}\x1b[J\x1b[${f.cursor_row};${f.cursor_column}H\x1b[?25h" }
+/// The keys there are. What doesn't fit is left out.
+priv fn Frame.keys(mut f: Frame, start: str, keys: [(str, str)]) {
+    f.line("")
+    f.to(1)
+    if !start.is_empty() {
+        f.put(BRIGHT, start)
+        f.put("", "  ")
+    }
+    for (key, what) in keys {
+        if f.at + std.text.str_width(key) + std.text.str_width(what) + 1 > f.cols { break }
+        f.put(BOLD, key)
+        f.put(DARK, " $what")
+        if f.at + 3 < f.cols { f.put("", "   ") }
+    }
+}
 
-/// A name in which the letters that were typed stand out, and the date doesn't.
-priv fn name_spans(e: Entry) -> Vec<Span> {
-    let out: Vec<Span> = []
-    let run = Span { style: "", text: "", column: NAME_COLUMN }
-    let date = date_len(e.name)
-    let at: u64 = 0
-    let next: u64 = 0
-    for c in e.name.chars() {
-        let style = if at < date { DARK } else { "" }
+/// Moves the cursor by some lines. Terminals take 0 for 1, so that says nothing.
+priv fn lines_by(n: u64, letter: str) -> str { if n == 0 { "" } else { "\x1b[$n$letter" } }
+
+/// The whole screen. It starts wherever the cursor is, and leaves it on the first line.
+/// That line's start is saved too, for the cleanup when this program ends.
+priv fn Frame.done(mut f: Frame) -> str {
+    if f.color { f.out.push(RESET) }
+    "\x1b[?2026h\x1b[?25l\r${f.out}\x1b[J${lines_by(f.row - 1, "A")}\r\x1b7\x1b[${f.cursor + 1}G\x1b[?25h\x1b[?2026l"
+}
+
+/// Text in which the letters that were typed stand out. It starts `skip` bytes into the name that
+/// `hits` is about.
+priv fn Frame.put_hits(mut f: Frame, style: str, text: str, skip: u64, hits: [u64]) {
+    let run = ""
+    let lit = false
+    let at = skip
+    for c in text.chars() {
         let one = ""
         one.push_char(c)
-        at += one.len()
-        while next < e.hits.len() && e.hits[next] < at {
-            style = HIT
-            next += 1
+        let end = at + one.len()
+        let hit = false
+        for h in hits { if h >= at && h < end { hit = true } }
+        at = end
+        if hit != lit {
+            f.put(if lit { HIT } else { style }, run)
+            run = ""
         }
-        if style != run.style && !run.text.is_empty() {
-            out.push(run)
-            run = Span { style: "", text: "" }
-        }
-        run.style = style
-        run.text.push(printable(one))
+        lit = hit
+        run.push(one)
     }
-    out.push(run)
-    out
+    f.put(if lit { HIT } else { style }, run)
 }
+
+/// The lines to ask for: enough to choose from, but the prompt above stays in sight.
+pub fn Picker.height(p: Picker) -> u64 { std.num.min(std.num.max(p.entries.len() + AROUND + 1, 12), 18) }
 
 /// The screen for the state that `p` is in.
 pub fn Picker.draw(mut p: Picker, cols: u64, rows: u64, color: bool) -> str {
-    let f = Frame { cols: std.num.max(cols, 2), rows: std.num.max(rows, 1), color }
+    let f = Frame { cols: std.num.max(cols, 2) - 1, rows: std.num.max(std.num.min(rows, p.height()), 1), color }
     match p.mode {
-        .List => p.draw_list(mut f),
-        .Delete => p.draw_delete(mut f),
-        .Rename => p.draw_rename(mut f),
-        .Graduate => p.draw_graduate(mut f),
+        .List => p.draw_input(mut f),
+        .Delete => f.input("delete", p.field, "type YES to confirm", ""),
+        .Rename => f.input("rename", p.field, p.current_name(), ""),
+        .Graduate => f.input("graduate", p.field, "where to?", ""),
+    }
+    // In a very low window the list goes last.
+    let around = if f.rows >= AROUND + 1 { AROUND } else { 1 }
+    if around == AROUND { f.rule() }
+    let height = std.num.max(f.rows, around) - around
+    let first = f.row
+    match p.mode {
+        .List => p.draw_list(mut f, height),
+        .Delete => p.draw_marked(mut f, height),
+        .Rename => f.say(height, ["Current name: ${p.current_name()}"]),
+        .Graduate => f.say(height, ["Moves ${p.current_name()} out of the tries, and leaves a link behind.", p.at.projects_from.clone()]),
+    }
+    while f.row < first + height { f.line("") }
+    if around == AROUND {
+        f.rule()
+        p.draw_keys(mut f)
     }
     f.done()
 }
 
-priv fn Picker.draw_list(mut p: Picker, mut f: Frame) {
-    f.line([Span { style: TITLE, text: p.title.clone() }], "", "")
-    f.rule()
-    f.input([Span { style: BOLD, text: "Search:" }, plain(" ")], p.query, "")
-    f.rule()
-    let height = if f.rows > 7 { f.rows - 6 } else { 1 }
-    p.page = height
-    // The row for a new try comes after an empty one.
-    let found = p.shown.len()
-    let gap: u64 = if found > 0 { 1 } else { 0 }
-    let line = if p.selected < found { p.selected } else { p.selected + gap }
-    if line < p.top { p.top = line }
-    if line >= p.top + height { p.top = line - height + 1 }
-    for i in p.top..p.top + height {
-        if i < found {
-            p.draw_entry(mut f, i)
-        } else if i == found + gap && p.can_create() {
-            let on = p.selected == found
-            let name = p.new_name() ?? "${p.at.today}-${printable(p.query.text())}"
-            f.line([Span { style: BRIGHT, text: if on { "→ " } else { "  " } }, plain("📂 "), Span { style: "", text: "Create new: ", column: NAME_COLUMN }, dark(name)], "", if on { SELECTED } else { "" })
-        } else if i == 0 {
-            f.line([dark("  No tries yet. Type a name to create one.")], "", "")
-        } else {
-            f.blank()
-        }
+priv fn Frame.say(mut f: Frame, height: u64, lines: [str]) {
+    for i in 0..std.num.min(lines.len(), height) {
+        f.line("")
+        f.to(NAME_AT)
+        f.put(DARK, lines[i])
     }
-    f.rule()
+}
+
+priv fn Picker.current_name(p: Picker) -> str { if p.current() is .Some(i) { p.entries[i].name.clone() } else { "" } }
+
+priv fn Picker.draw_input(p: Picker, mut f: Frame) {
+    let count = if p.query.is_empty() { "${p.entries.len()}" } else { "${p.shown.len()} of ${p.entries.len()}" }
+    f.input(p.title, p.query, if p.pick_only { "which one?" } else { "find or create" }, count)
+}
+
+priv fn Picker.draw_keys(p: Picker, mut f: Frame) {
     let marked = p.marked().len()
     if !p.note.is_empty() {
-        f.line([Span { style: BRIGHT, text: printable(p.note) }], "", "")
+        f.line("")
+        f.to(1)
+        f.put(BRIGHT, p.note)
+    } else if p.mode != .List {
+        f.keys("", [("enter", "confirm"), ("esc", "back")])
     } else if marked > 0 {
-        f.line([Span { style: BRIGHT, text: "DELETE MODE" }, plain(" | $marked marked | "), dark("Ctrl-D: Toggle  Enter: Confirm  Esc: Cancel")], "", "")
+        f.keys("$marked marked", [("enter", "delete"), ("^D", "mark or unmark"), ("esc", "unmark all")])
     } else if p.pick_only {
-        f.line([dark("↑/↓: Navigate  Enter: Select  Esc: Cancel")], "", "")
+        f.keys("", [("enter", "choose"), ("↑↓", "move"), ("esc", "cancel")])
+    } else if p.can_create() {
+        f.keys("", [("enter", "open"), ("esc", "cancel"), ("^T", "create"), ("^R", "rename"), ("^G", "graduate"), ("^D", "delete")])
     } else {
-        f.line([dark("↑/↓: Navigate  Enter: Select  ^R: Rename  ^G: Graduate  ^D: Delete  Esc: Cancel")], "", "")
+        f.keys("", [("enter", "open"), ("esc", "cancel"), ("↑↓", "move"), ("^R", "rename"), ("^G", "graduate"), ("^D", "delete")])
     }
 }
 
-priv fn Picker.draw_entry(p: Picker, mut f: Frame, i: u64) {
-    let e = p.entries[p.shown[i]]
-    let on = i == p.selected
-    let icon = if e.marked { "🗑️ " } else if e.link { "🔗 " } else { "📁 " }
-    let spans = [Span { style: BRIGHT, text: if on { "→ " } else { "  " } }, plain(icon)].to_vec()
-    for s in name_spans(e) { spans.push(s.clone()) }
-    let right = "${ago(e.touched, p.at.now)}, "
-    std.text.push_f64_ties_even(mut right, e.score.to_f64(), 1)
-    f.line(spans, right, if e.marked { DANGER } else if on { SELECTED } else { "" })
-}
-
-/// The end of each dialog.
-priv fn Picker.draw_end(p: Picker, mut f: Frame) {
-    f.blank()
-    if !p.note.is_empty() {
-        f.line([Span { style: BRIGHT, text: printable(p.note) }], "", "")
-        f.blank()
+priv fn Picker.draw_list(mut p: Picker, mut f: Frame, height: u64) {
+    p.page = std.num.max(height, 1)
+    if p.selected < p.top { p.top = p.selected }
+    if p.selected >= p.top + p.page { p.top = p.selected - p.page + 1 }
+    for i in p.top..p.top + height {
+        let on = i == p.selected
+        let base = if on { SELECTED } else { "" }
+        if i < p.shown.len() {
+            let e = p.entries[p.shown[i]]
+            f.entry(on, if e.marked { "✗" } else if e.link { "↗" } else { "" }, e.name, e.hits.view_of(), ago(e.touched, p.at.now), if e.marked { DANGER } else { base })
+        } else if i == p.shown.len() && p.can_create() {
+            let name = p.new_name() ?? "${p.at.today}-${p.query.text()}"
+            f.entry(on, "+", name, [], "new", base)
+        } else if i == 0 {
+            f.say(1, [if p.pick_only { "No tries match." } else { "No tries yet. Type a name to create one." }])
+        } else {
+            return
+        }
     }
-    f.rule()
-    f.line([dark("Enter: Confirm  Esc: Cancel")], "", "")
 }
 
-priv fn Picker.draw_delete(p: Picker, mut f: Frame) {
+/// A line of the list. The date of a try has a column of its own, if there is room for one.
+priv fn Frame.entry(mut f: Frame, on: bool, symbol: str, name: str, hits: [u64], when: str, base: str) {
+    let ago_at = if f.cols >= AGO_FROM { f.cols - AGO_WIDTH - 1 } else { f.cols }
+    let date_at = if f.cols >= DATE_FROM { ago_at - DATE_WIDTH - 2 } else { ago_at }
+    let skip = if date_at < ago_at { date_len(name) } else { 0 }
+    f.line(base)
+    f.to(MARKER_AT)
+    if on { f.put(TITLE, "›") }
+    f.to(SYMBOL_AT)
+    f.put(BRIGHT, symbol)
+    f.to(NAME_AT)
+    let room = if date_at > NAME_AT + 2 { date_at - NAME_AT - 2 } else { f.cols - f.at }
+    let rest: str = name[skip..].clone()
+    let short = shorten(rest, room)
+    f.put_hits(if on { BOLD } else { "" }, short, skip, hits)
+    if skip > 0 {
+        f.to(date_at)
+        let date: str = name[..DATE_WIDTH].clone()
+        f.put_hits(DARK, date, 0, hits)
+    }
+    if ago_at < f.cols {
+        f.to(ago_at + AGO_WIDTH - std.num.min(std.text.str_width(when), AGO_WIDTH))
+        f.put(DARK, when)
+    }
+}
+
+/// The tries to delete.
+priv fn Picker.draw_marked(p: Picker, mut f: Frame, height: u64) {
     let names = p.marked()
-    f.line([Span { style: BOLD, text: "🗑️  Delete ${names.len()} director${if names.len() == 1 { "y" } else { "ies" }}?" }], "", "")
-    f.rule()
-    f.blank()
-    let most = if f.rows > 11 { f.rows - 10 } else { 1 }
-    for i in 0..std.num.min(names.len(), most) { f.line([dark("  - "), plain(printable(names[i]))], "", "") }
-    if names.len() > most { f.line([dark("  ...and ${names.len() - most} more")], "", "") }
-    f.blank()
-    f.input([dark("Type "), Span { style: BRIGHT, text: "YES" }, dark(" to confirm: ")], p.field, "")
-    p.draw_end(mut f)
-}
-
-priv fn Picker.current_name(p: Picker) -> str {
-    if p.current() is .Some(i) { printable(p.entries[i].name) } else { "" }
-}
-
-priv fn Picker.draw_rename(p: Picker, mut f: Frame) {
-    let name = p.current_name()
-    f.line([Span { style: BOLD, text: "📝 Rename Directory" }], "", "")
-    f.rule()
-    f.blank()
-    f.line([dark("Current: "), plain(name)], "", "")
-    f.blank()
-    f.input([dark("New name: ")], p.field, name)
-    p.draw_end(mut f)
-}
-
-priv fn Picker.draw_graduate(p: Picker, mut f: Frame) {
-    f.line([Span { style: BOLD, text: "🎓 Graduate to a project" }], "", "")
-    f.rule()
-    f.blank()
-    f.line([dark("Current: "), plain(p.current_name())], "", "")
-    f.blank()
-    f.input([dark("Move to: ")], p.field, "")
-    f.blank()
-    f.line([dark("${p.at.projects_from} Leaves a link behind.")], "", "")
-    p.draw_end(mut f)
+    let most = if names.len() > height && height > 0 { height - 1 } else { height }
+    for i in 0..std.num.min(names.len(), most) { f.entry(false, "✗", names[i], [], "", DANGER) }
+    if names.len() > most && height > 0 { f.say(1, ["and ${names.len() - most} more"]) }
 }
