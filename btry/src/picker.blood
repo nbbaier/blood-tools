@@ -109,8 +109,8 @@ pub fn Picker.key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
             if p.marked().is_empty() { return .Cancel }
             for i in 0..p.entries.len() { p.entries[i].marked = false }
         }
-        .Up | .Ctrl('P') => if p.selected > 0 { p.selected -= 1 },
-        .Down | .Ctrl('N') => if p.selected < last { p.selected += 1 },
+        .Up => if p.selected > 0 { p.selected -= 1 },
+        .Down => if p.selected < last { p.selected += 1 },
         .PageUp => p.selected -= std.num.min(p.page, p.selected),
         .PageDown => p.selected = std.num.min(p.selected + p.page, last),
         .Enter => {
@@ -121,7 +121,7 @@ pub fn Picker.key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
             if p.current() is .Some(i) { return .Open(p.entries[i].path.clone()) }
             if p.can_create() { return p.create() }
         }
-        .Ctrl('D') | .Ctrl('R') | .Ctrl('G') | .Ctrl('T') => {
+        .Ctrl('D') | .Ctrl('R') | .Ctrl('P') | .Ctrl('T') => {
             if p.pick_only { return .Stay }
             if key == .Ctrl('T') { return p.create() }
             let i = p.current() ?? (return .Stay)
@@ -181,8 +181,17 @@ pub fn name_problem(base: str, from: str, to: str) -> str needs { std.sys.Fs } {
     if to.contains("/") { return "Name cannot contain /" }
     if to.starts_with(".") { return "Name cannot start with a dot, which would hide it" }
     // Where case doesn't count, a name with other capitals is the same directory.
-    if is_taken(base, to) && std.text.ascii_lower_str(to) != std.text.ascii_lower_str(from) { return "Directory exists: $to" }
+    if is_taken(base, to) && !is_same(join_path(base, from), join_path(base, to)) { return "Directory exists: $to" }
     ""
+}
+
+/// Whether two paths are names of one thing. A link isn't the same as what it leads to.
+priv fn is_same(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.lstat(a) ?? (return false)
+    let y = std.sys.Fs.lstat(b) ?? (return false)
+    let id = x.file_id() ?? (return false)
+    let other = y.file_id() ?? (return false)
+    id == other
 }
 
 /// Why the try in `from` can't move to `to`, or `""` if it can.

@@ -12,7 +12,7 @@ test "a script" {
 
 test "names that look like options are not" {
     assert delete_script("/t", ["-x"], "/w").steps[1].starts_with("test -d './-x' && ")
-    assert rename_script("/t", "-a", "b").steps[1] == "mv './-a' 'b'"
+    assert rename_script("/t", "-a", "b", false).steps[1] == "mv './-a' 'b'"
 }
 
 test "a pull request" {
@@ -21,6 +21,16 @@ test "a pull request" {
     assert steps[0] == "git clone 'https://github.com/me/tool.git' '/t/x'"
     assert steps[1] == "git -C '/t/x' fetch origin 'pull/12/head'"
     assert steps[2] == "git -C '/t/x' checkout --detach FETCH_HEAD"
+}
+
+test "a step that may fail doesn't hide that another did" {
+    assert open_script("/t/a").text(["x || true"]).ends_with(" && \\\n  eval 'x || true'\n")
+    assert delete_script("/t", ["a"], "/w").steps[2].starts_with("eval ")
+}
+
+test "git hears of a renamed worktree" {
+    assert rename_script("/t", "a", "b", false).steps.len() == 2
+    assert rename_script("/t", "a", "b", true).steps[2].contains("worktree repair")
 }
 
 test "promoting" {

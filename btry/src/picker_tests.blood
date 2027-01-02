@@ -122,8 +122,8 @@ test "renaming" {
 
 test "promoting asks where to" {
     provide { std.sys.Host } {
-        assert pressed("", "CTRL-G,CTRL-U,/btry-test-x,ENTER") == "promote /t/2025-01-01-alpha /btry-test-x"
-        assert pressed("", "CTRL-G,CTRL-U,/no-such-dir/x,ENTER") == "stay"
+        assert pressed("", "CTRL-P,CTRL-U,/btry-test-x,ENTER") == "promote /t/2025-01-01-alpha /btry-test-x"
+        assert pressed("", "CTRL-P,CTRL-U,/no-such-dir/x,ENTER") == "stay"
     }
 }
 
@@ -131,13 +131,13 @@ test "a selector for picking changes nothing" {
     provide { std.sys.Host } {
         let p = picker("")
         p.pick_only = true
-        assert p.press("CTRL-D,CTRL-R,CTRL-G,CTRL-T,zzz,ENTER") == "stay"
+        assert p.press("CTRL-D,CTRL-R,CTRL-P,CTRL-T,zzz,ENTER") == "stay"
     }
 }
 
 test "every screen fits, at any size" {
     provide { std.sys.Host } {
-        for keys in ["", "zz", "CTRL-D", "CTRL-D,ENTER", "CTRL-R", "CTRL-G"] {
+        for keys in ["", "zz", "CTRL-D", "CTRL-D,ENTER", "CTRL-R", "CTRL-P"] {
             for rows in [1u64, 5, 9, 24] {
                 for cols in [1u64, 7, 30, 100] {
                     let p = picker("")

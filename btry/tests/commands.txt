@@ -59,6 +59,10 @@ Cancelled.
 rc 1
 Cancelled.
 rc 1
+@/t/TODAY-moved
+worktree @/repo
+worktree @/t/TODAY-moved
+rc 128
 2024-03-03-beta
 2025-01-01-omega-y
 2025-02-02-omega-y
@@ -66,6 +70,7 @@ rc 1
 2025-06-06-it's;touch HACKED
 2025-07-07-back\
 2025-08-08-q\';touch HACKED;'
+TODAY-moved
 TODAY-two-words
 TODAY-two-words-2
 plain

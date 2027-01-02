@@ -73,7 +73,7 @@ fn Program.rename(g: Program, words: [str]) -> Script needs { std.sys.Fs } fails
     if to == from { fail Stop { why: "Error: It is called that already" } }
     let problem = name_problem(g.base, from, to)
     if !problem.is_empty() { fail Stop { why: "Error: $problem" } }
-    rename_script(g.base, from, to)
+    rename_script(g.base, from, to, is_worktree(join_path(g.base, from)))
 }
 
 fn Program.remove(g: Program, words: [str]) -> Script needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } fails { Stop } {

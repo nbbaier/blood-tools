@@ -111,11 +111,11 @@ priv fn help(base: str, color: bool) -> str {
   try --help, try --version
 
 #Keys:#
-  ↑ ↓ PgUp PgDn, ^P ^N        ~Move~
+  ↑ ↓ PgUp PgDn               ~Move~
   Enter                       ~Go to the try, or create it~
   ^T                          ~Create a try with the typed name~
   ^R                          ~Rename~
-  ^G                          ~Promote: move it to your projects, and leave a link~
+  ^P                          ~Promote: move it to your projects, and leave a link~
   ^D                          ~Mark for deletion; Enter then asks~
   Esc                         ~Cancel~
 
@@ -167,7 +167,7 @@ priv fn Program.select(g: Program, words: [str]) -> Script needs { std.sys.Fs, s
         .Open { path } => open_script(std.sys.Fs.resolve(path) ?? path),
         .Create { name } => create_script(join_path(base, name)),
         .Delete { names } => delete_script(base, names, g.cwd),
-        .Rename { from, to } => rename_script(base, from, to),
+        .Rename { from, to } => rename_script(base, from, to, is_worktree(join_path(base, from))),
         .Promote { from, to } => promote_script(from, to, is_worktree(from)),
         .Cancel | .Stay => fail Stop { why: "Cancelled." },
     }

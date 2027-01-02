@@ -39,6 +39,10 @@ pub fn worktree_script(repo: str, path: str) -> Script {
     Script { steps: ["$git worktree add ${quote(path)}"], cd: .Some(path.clone()) }
 }
 
+/// A command with an `||` in it, as one step. Without this it would hide that a step before it failed.
+/// The shells have no other way to group commands in common.
+priv fn grouped(command: str) -> str { "eval ${quote(command)}" }
+
 /// Deletes tries, then goes back to `cwd`, unless that was in one of them.
 pub fn delete_script(base: str, names: Vec<str>, cwd: str) -> Script {
     let steps: Vec<str> = ["cd ${quote(base)}"]
@@ -46,12 +50,18 @@ pub fn delete_script(base: str, names: Vec<str>, cwd: str) -> Script {
         let word = quote_name(name)
         steps.push("test -d $word && rm -rf $word")
     }
-    steps.push("cd ${quote(cwd)} 2>/dev/null || cd ${quote(base)}")
+    steps.push(grouped("cd ${quote(cwd)} 2>/dev/null || cd ${quote(base)}"))
     Script { steps }
 }
 
-pub fn rename_script(base: str, from: str, to: str) -> Script {
-    Script { steps: ["cd ${quote(base)}", "mv ${quote_name(from)} ${quote_name(to)}"], cd: .Some(join_path(base, to)) }
+pub fn rename_script(base: str, from: str, to: str, is_worktree: bool) -> Script {
+    let steps: Vec<str> = ["cd ${quote(base)}", "mv ${quote_name(from)} ${quote_name(to)}"]
+    if is_worktree {
+        // This tells git the new name. Unlike `git worktree move`, it can change only capitals,
+        // and works with submodules.
+        steps.push(grouped("git -C ${quote_name(to)} worktree repair >/dev/null 2>&1 || echo 'Git still has the old name: run git worktree repair here.'"))
+    }
+    Script { steps, cd: .Some(join_path(base, to)) }
 }
 
 /// Moves a try out, and leaves a link to it in its place.
@@ -80,7 +90,7 @@ pub fn Script.text(s: Script, labels: Vec<str>) -> str {
     if s.cd is .Some(path) {
         lines.push("cd ${quote(path)}")
         lines.push("printf '%s\\n' ${quote(path)}")
-        for label in labels { lines.push(label.clone()) }
+        for label in labels { lines.push(grouped(label)) }
     }
     "# if you can read this, you didn't launch try from an alias. run try --help.\n${std.text.join(lines, " && \\\n  ")}\n"
 }

@@ -57,11 +57,11 @@ own, and typing still searches it.
      hemostatic-site                               2026-12-31   17h ago
    + his                                           2027-01-02       new
 ────────────────────────────────────────────────────────────────────────
- enter open   esc cancel   ^T create   ^R rename   ^G promote
+ enter open   esc cancel   ^T create   ^R rename   ^P promote
 ```
 
 `^R` renames, `^D` marks for deletion (Enter then asks for a `YES`), `^T` creates a try with the typed
-name, and `^G` promotes a try. That moves it to your projects and leaves a link in its place, marked `↗`.
+name, and `^P` promotes a try. That moves it to your projects and leaves a link in its place, marked `↗`.
 Projects are next to the tries, or in `TRY_PROJECTS`.
 
 `try --help` has the rest.
@@ -91,10 +91,9 @@ blood test btry              # from the top of the repository
 btry/tests/commands.py       # the commands, in bash, zsh and fish; build first
 ```
 
-tobi/try's suite (`spec/tests/runner.sh /path/to/btry` in that repository) has 399 checks, and 351 pass.
-Of the others, 47 look for the old full-screen layout (its icons, labels and scores) and one for the word
-"Graduated". With that layout and word,
-before the selector moved below the prompt, all 399 passed.
+tobi/try's suite (`spec/tests/runner.sh /path/to/btry` in that repository) has 399 checks. 349 pass once its
+keys are changed to the ones here (`^P` promotes, and only the arrows move). Of the others, 47 look for the
+old full-screen layout, one for the word "Graduated", and two for the exact quoting of the tab titles.
 
 ## License
 

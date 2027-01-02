@@ -248,9 +248,9 @@ priv fn Picker.draw_keys(p: Picker, mut f: Frame) {
     } else if p.pick_only {
         f.keys("", [("enter", "choose"), ("↑↓", "move"), ("esc", "cancel")])
     } else if p.can_create() {
-        f.keys("", [("enter", "open"), ("esc", "cancel"), ("^T", "create"), ("^R", "rename"), ("^G", "promote"), ("^D", "delete")])
+        f.keys("", [("enter", "open"), ("esc", "cancel"), ("^T", "create"), ("^R", "rename"), ("^P", "promote"), ("^D", "delete")])
     } else {
-        f.keys("", [("enter", "open"), ("esc", "cancel"), ("↑↓", "move"), ("^R", "rename"), ("^G", "promote"), ("^D", "delete")])
+        f.keys("", [("enter", "open"), ("esc", "cancel"), ("↑↓", "move"), ("^R", "rename"), ("^P", "promote"), ("^D", "delete")])
     }
 }
 
