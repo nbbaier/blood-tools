@@ -30,10 +30,22 @@ Tries are in `~/src/tries`. Set `TRY_PATH` for another place, or fix one with `b
 | Command | What it does |
 | --- | --- |
 | `try [query]` | Choose a try, or create one |
+| `try -` | Go back to the try you used before |
+| `try go <query>` | Go to the best match |
+| `try new <name>` | Create a try |
+| `try list [query]` | Print names, best first; takes `--paths`, `--print0` and `--limit <n>` |
+| `try path [query]` | Print the path of the best match |
+| `try rename <try> <name>` | Rename a try; its date stays |
+| `try remove <try>` | Delete a try, after you type `YES` |
+| `try promote <try> [place]` | Move a try to your projects, and leave a link |
 | `try <url> [name]` | Clone a repository, or a GitHub pull request, into a new try |
 | `try fork [query]` | Copy a try, without what its `.gitignore` leaves out; `--preserve-history` keeps the commits |
 | `try . <name>` | Add a worktree of this repository |
 | `try <./path> [name]` | Add a worktree of another one |
+
+`go` and `path` take the first match that the selector would show. `rename`, `remove` and `promote` want
+the name of a try, with or without its date, and never guess. To search for a word that is a command, put
+`cd` before it: `try cd new`.
 
 The selector opens below the prompt and goes away when you're done. The date of a try has a column of its
 own, and typing still searches it.
@@ -45,18 +57,20 @@ own, and typing still searches it.
      hemostatic-site                               2026-12-31   17h ago
    + his                                           2027-01-02       new
 ────────────────────────────────────────────────────────────────────────
- enter open   esc cancel   ^T create   ^R rename   ^G graduate
+ enter open   esc cancel   ^T create   ^R rename   ^G promote
 ```
 
 `^R` renames, `^D` marks for deletion (Enter then asks for a `YES`), `^T` creates a try with the typed
-name, and `^G` graduates a try. That moves it to your projects and leaves a link in its place, marked `↗`.
+name, and `^G` promotes a try. That moves it to your projects and leaves a link in its place, marked `↗`.
 Projects are next to the tries, or in `TRY_PROJECTS`.
 
 `try --help` has the rest.
 
 ## Differences from nbbaier/try-cli
 
-The selector is new. Also new, after tobi/try: graduating, pull requests, worktrees of other repositories, addresses such as
+The selector is new, and so are the commands from `-` to `promote` above, most of them after
+[tobi/try-blood](https://github.com/tobi/try-blood). Also new, after tobi/try: promoting (it calls that
+graduating), pull requests, worktrees of other repositories, addresses such as
 `ssh://host:port/…`, free names when one is taken, checks on new names, and tab titles in herdr and cmux.
 
 Fixed:
@@ -73,11 +87,13 @@ A clone or worktree whose name is taken gets a number. Left out of tobi/try: `tr
 ## Test
 
 ```
-blood test btry
+blood test btry              # from the top of the repository
+btry/tests/commands.py       # the commands, in bash, zsh and fish; build first
 ```
 
-tobi/try's suite (`spec/tests/runner.sh /path/to/btry` in that repository) has 399 checks, and 352 pass.
-The other 47 look for the old full-screen layout: its icons, labels and scores. With that layout,
+tobi/try's suite (`spec/tests/runner.sh /path/to/btry` in that repository) has 399 checks, and 351 pass.
+Of the others, 47 look for the old full-screen layout (its icons, labels and scores) and one for the word
+"Graduated". With that layout and word,
 before the selector moved below the prompt, all 399 passed.
 
 ## License

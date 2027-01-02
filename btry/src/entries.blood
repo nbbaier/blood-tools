@@ -6,7 +6,9 @@ pub struct Entry {
     pub path: str
     /// When it was last touched, in seconds since 1970.
     pub touched: i64 = 0
-    /// Whether it is a link, as one that graduated is.
+    /// The same in nanoseconds, to tell apart what was touched in the same second.
+    pub stamp: i64 = 0
+    /// Whether it is a link, as one that was promoted is.
     pub link: bool = false
     pub marked: bool = false
     pub score: f32 = 0.0
@@ -23,7 +25,7 @@ pub fn scan(base: str) -> Vec<Entry> needs { std.sys.Fs } {
         let path = join_path(base, it.name)
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? (continue)
         if !(st.kind is .Dir) { continue }
-        out.push(Entry { name: it.name.clone(), path, touched: std.i64.div_floor(st.modified.ns, 1000000000), link: it.kind is .Symlink })
+        out.push(Entry { name: it.name.clone(), path, touched: std.i64.div_floor(st.modified.ns, 1000000000), stamp: st.modified.ns, link: it.kind is .Symlink })
     }
     out
 }

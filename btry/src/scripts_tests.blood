@@ -23,13 +23,21 @@ test "a pull request" {
     assert steps[2] == "git -C '/t/x' checkout --detach FETCH_HEAD"
 }
 
-test "graduating" {
-    assert graduate_script("/t/a", "/p/a", false).steps[0] == "mv '/t/a' '/p/a'"
-    assert graduate_script("/t/a", "/p/a", true).steps[1] == "git worktree move '/t/a' '/p/a'"
+test "promoting" {
+    assert promote_script("/t/a", "/p/a", false).steps[0] == "mv '/t/a' '/p/a'"
+    assert promote_script("/t/a", "/p/a", true).steps[1] == "git worktree move '/t/a' '/p/a'"
 }
 
 test "the path is fixed only if it was given" {
     assert init_script(false, "/b", .Some("/t")).contains("exec --path '/t' \"$$@\"")
     assert init_script(false, "/b", .None).contains("\"$${TRY_PATH:-$$HOME/src/tries}\"")
     assert init_script(true, "/b", .None).contains("set -q TRY_PATH")
+}
+
+test "what is printed reaches the shell as words" {
+    assert quote("a\\b") == "'a'\"\\\\\"'b'"
+    let text = Script { print: ["a", "$$(b)"] }.text([])
+    assert text.ends_with("run try --help.\nprintf '%s\\n' 'a' '$$(b)'\n")
+    let ended = Script { print: ["a"], nul: true }.text([])
+    assert ended.ends_with("printf '%s\\0' 'a'\n")
 }

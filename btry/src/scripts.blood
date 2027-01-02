@@ -7,10 +7,14 @@ pub struct Script {
     pub steps: Vec<str> = []
     /// Where the shell should end up, if there is a new place.
     pub cd: Option<str> = .None
+    /// What to print, and whether each of it ends with a NUL instead of a line break.
+    pub print: Vec<str> = []
+    pub nul: bool = false
 }
 
 /// One word for the shell, whatever is in it.
-pub fn quote(text: str) -> str { "'${text.replace("'", "'\"'\"'")}'" }
+/// In fish, unlike in the others, a backslash means something between single quotes.
+pub fn quote(text: str) -> str { "'${text.replace("'", "'\"'\"'").replace("\\", "'\"\\\\\"'")}'" }
 
 /// A name inside the current directory. One that starts with a dash is not an option.
 priv fn quote_name(name: str) -> str { if name.starts_with("-") { quote("./$name") } else { quote(name) } }
@@ -51,7 +55,7 @@ pub fn rename_script(base: str, from: str, to: str) -> Script {
 }
 
 /// Moves a try out, and leaves a link to it in its place.
-pub fn graduate_script(from: str, to: str, is_worktree: bool) -> Script {
+pub fn promote_script(from: str, to: str, is_worktree: bool) -> Script {
     let steps: Vec<str> = []
     if is_worktree {
         // Git has to know where the worktree went, and can be asked only from inside.
@@ -61,13 +65,18 @@ pub fn graduate_script(from: str, to: str, is_worktree: bool) -> Script {
         steps.push("mv ${quote(from)} ${quote(to)}")
     }
     steps.push("ln -s ${quote(to)} ${quote(from)}")
-    steps.push("echo ${quote("Graduated: ${base_name(from)} → $to")}")
+    steps.push("echo ${quote("Promoted: ${base_name(from)} → $to")}")
     Script { steps, cd: .Some(to.clone()) }
 }
 
 /// The script as the shell gets it. `labels` are commands that may fail.
 pub fn Script.text(s: Script, labels: Vec<str>) -> str {
     let lines = s.steps.clone()
+    // The shell runs what this program prints. Names have to reach it as words, not as commands.
+    if !s.print.is_empty() {
+        let words = std.text.join([quote(line) for line in s.print], " ")
+        lines.push("printf ${if s.nul { "'%s\\0'" } else { "'%s\\n'" }} $words")
+    }
     if s.cd is .Some(path) {
         lines.push("cd ${quote(path)}")
         lines.push("printf '%s\\n' ${quote(path)}")

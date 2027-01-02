@@ -70,14 +70,21 @@ pub struct Frame {
 /// Starts a line on a background of `base`.
 priv fn Frame.line(mut f: Frame, base: str) {
     if f.row > 0 {
-        if f.color { f.out.push(RESET) }
+        f.end()
         f.out.push("\r\n")
     }
     f.row += 1
     f.at = 0
     f.base = if f.color { base.clone() } else { "" }
-    f.out.push(f.base)
     f.out.push("\x1b[K")
+    f.out.push(f.base)
+}
+
+/// Ends a line. Its background goes as far as the rules do.
+priv fn Frame.end(mut f: Frame) {
+    if f.base.is_empty() { return }
+    f.out.push(std.text.repeat(" ", f.cols - std.num.min(f.at, f.cols)))
+    f.out.push(RESET)
 }
 
 /// Goes on to a column. That is said as well, since terminals don't agree on the width of all text.
@@ -155,7 +162,7 @@ priv fn lines_by(n: u64, letter: str) -> str { if n == 0 { "" } else { "\x1b[$n$
 /// The whole screen. It starts wherever the cursor is, and leaves it on the first line.
 /// That line's start is saved too, for the cleanup when this program ends.
 priv fn Frame.done(mut f: Frame) -> str {
-    if f.color { f.out.push(RESET) }
+    f.end()
     "\x1b[?2026h\x1b[?25l\r${f.out}\x1b[J${lines_by(f.row - 1, "A")}\r\x1b7\x1b[${f.cursor + 1}G\x1b[?25h\x1b[?2026l"
 }
 
@@ -192,7 +199,7 @@ pub fn Picker.draw(mut p: Picker, cols: u64, rows: u64, color: bool) -> str {
         .List => p.draw_input(mut f),
         .Delete => f.input("delete", p.field, "type YES to confirm", ""),
         .Rename => f.input("rename", p.field, p.current_name(), ""),
-        .Graduate => f.input("graduate", p.field, "where to?", ""),
+        .Promote => f.input("promote", p.field, "where to?", ""),
     }
     // In a very low window the list goes last.
     let around = if f.rows >= AROUND + 1 { AROUND } else { 1 }
@@ -203,7 +210,7 @@ pub fn Picker.draw(mut p: Picker, cols: u64, rows: u64, color: bool) -> str {
         .List => p.draw_list(mut f, height),
         .Delete => p.draw_marked(mut f, height),
         .Rename => f.say(height, ["Current name: ${p.current_name()}"]),
-        .Graduate => f.say(height, ["Moves ${p.current_name()} out of the tries, and leaves a link behind.", p.at.projects_from.clone()]),
+        .Promote => f.say(height, ["Moves ${p.current_name()} out of the tries, and leaves a link behind.", p.at.projects_from.clone()]),
     }
     while f.row < first + height { f.line("") }
     if around == AROUND {
@@ -235,15 +242,15 @@ priv fn Picker.draw_keys(p: Picker, mut f: Frame) {
         f.to(1)
         f.put(BRIGHT, p.note)
     } else if p.mode != .List {
-        f.keys("", [("enter", "confirm"), ("esc", "back")])
+        f.keys("", [("enter", "confirm"), ("esc", if p.delete_only { "cancel" } else { "back" })])
     } else if marked > 0 {
         f.keys("$marked marked", [("enter", "delete"), ("^D", "mark or unmark"), ("esc", "unmark all")])
     } else if p.pick_only {
         f.keys("", [("enter", "choose"), ("↑↓", "move"), ("esc", "cancel")])
     } else if p.can_create() {
-        f.keys("", [("enter", "open"), ("esc", "cancel"), ("^T", "create"), ("^R", "rename"), ("^G", "graduate"), ("^D", "delete")])
+        f.keys("", [("enter", "open"), ("esc", "cancel"), ("^T", "create"), ("^R", "rename"), ("^G", "promote"), ("^D", "delete")])
     } else {
-        f.keys("", [("enter", "open"), ("esc", "cancel"), ("↑↓", "move"), ("^R", "rename"), ("^G", "graduate"), ("^D", "delete")])
+        f.keys("", [("enter", "open"), ("esc", "cancel"), ("↑↓", "move"), ("^R", "rename"), ("^G", "promote"), ("^D", "delete")])
     }
 }
 

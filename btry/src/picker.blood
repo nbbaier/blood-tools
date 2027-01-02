@@ -2,7 +2,7 @@
 namespace btry
 
 @derive(Copy, Eq, Show)
-pub enum Mode { List, Delete, Rename, Graduate }
+pub enum Mode { List, Delete, Rename, Promote }
 
 /// What the selector was closed with.
 pub enum Choice {
@@ -13,7 +13,7 @@ pub enum Choice {
     Create { name: str }
     Delete { names: Vec<str> }
     Rename { from: str, to: str }
-    Graduate { from: str, to: str }
+    Promote { from: str, to: str }
 }
 
 /// Where the selector is, and when.
@@ -21,7 +21,7 @@ pub struct Setting {
     pub base: str
     pub home: str
     pub cwd: str
-    /// Where a try goes when it graduates, and how that was decided.
+    /// Where a try goes when it is promoted, and how that was decided.
     pub projects: str
     pub projects_from: str
     /// `YYYY-MM-DD`.
@@ -35,6 +35,8 @@ pub struct Picker {
     pub title: str = "try"
     /// Only for choosing a try there is.
     pub pick_only: bool = false
+    /// Only for deleting what is marked already.
+    pub delete_only: bool = false
     pub entries: Vec<Entry> = []
     /// Which entries match, best first.
     pub shown: Vec<u64> = []
@@ -61,11 +63,11 @@ pub fn Picker.new(move at: Setting, query: str) -> Picker needs { std.sys.Fs } {
 /// Finds and sorts the entries for the query.
 pub fn Picker.search(mut p: Picker) {
     let query = p.query.text()
-    let found: Vec<(f32, u64)> = []
+    let found: Vec<(f32, u64, i64)> = []
     for i in 0..p.entries.len() {
-        if p.entries[i].rank(query, p.at.now) { found.push((p.entries[i].score, i)) }
+        if p.entries[i].rank(query, p.at.now) { found.push((p.entries[i].score, i, p.entries[i].stamp)) }
     }
-    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { b.2.cmp(a.2) } }
     p.shown = [f.1 for f in found]
     p.selected = 0
     p.top = 0
@@ -131,7 +133,7 @@ pub fn Picker.key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
             } else if p.entries[i].link {
                 p.note = "This one is a link already"
             } else {
-                p.open_dialog(.Graduate, join_path(p.at.projects, undated(name)))
+                p.open_dialog(.Promote, join_path(p.at.projects, undated(name)))
             }
         }
         _ => {
@@ -155,6 +157,7 @@ priv fn Picker.date_of(p: Picker, name: str) -> str {
 
 priv fn Picker.dialog_key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs } {
     if key == .Esc || key == .Ctrl('C') {
+        if p.delete_only { return .Cancel }
         p.mode = .List
         return .Stay
     }
@@ -164,12 +167,32 @@ priv fn Picker.dialog_key(mut p: Picker, key: Key) -> Choice needs { std.sys.Fs 
     }
     if p.mode == .Delete {
         if p.field.text() == "YES" { return .Delete(p.marked()) }
-        p.mode = .List
+        if !p.delete_only { p.mode = .List }
         p.note = "Nothing deleted: that takes a YES in capitals"
         return .Stay
     }
     let i = p.current() ?? (return .Stay)
-    if p.mode == .Rename { p.rename(p.entries[i].name.clone()) } else { p.graduate(p.entries[i].path.clone()) }
+    if p.mode == .Rename { p.rename(p.entries[i].name.clone()) } else { p.promote(p.entries[i].path.clone()) }
+}
+
+/// Why a try can't be renamed from `from` to `to`, or `""` if it can.
+pub fn name_problem(base: str, from: str, to: str) -> str needs { std.sys.Fs } {
+    if to.is_empty() { return "Name cannot be empty" }
+    if to.contains("/") { return "Name cannot contain /" }
+    if to.starts_with(".") { return "Name cannot start with a dot, which would hide it" }
+    // Where case doesn't count, a name with other capitals is the same directory.
+    if is_taken(base, to) && std.text.ascii_lower_str(to) != std.text.ascii_lower_str(from) { return "Directory exists: $to" }
+    ""
+}
+
+/// Why the try in `from` can't move to `to`, or `""` if it can.
+pub fn place_problem(from: str, to: str) -> str needs { std.sys.Fs } {
+    let parent = dir_name(to)
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(to)
+    if there.is_some() { return "Destination already exists: $to" }
+    if !is_dir(parent) { return "Parent directory does not exist: $parent" }
+    if is_within(to, from) { return "A try cannot move into itself" }
+    ""
 }
 
 priv fn Picker.rename(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
@@ -180,28 +203,19 @@ priv fn Picker.rename(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
         p.mode = .List
         return .Stay
     }
-    p.note = if to.is_empty() { "Name cannot be empty" }
-        else if to.contains("/") { "Name cannot contain /" }
-        else if to.starts_with(".") { "Name cannot start with a dot, which would hide it" }
-        else if is_taken(p.at.base, to) && std.text.ascii_lower_str(to) != std.text.ascii_lower_str(from) { "Directory exists: $to" }
-        else { "" }
+    p.note = name_problem(p.at.base, from, to)
     if p.note.is_empty() { .Rename { from: from.clone(), to } } else { .Stay }
 }
 
-priv fn Picker.graduate(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
+priv fn Picker.promote(mut p: Picker, from: str) -> Choice needs { std.sys.Fs } {
     let typed = p.field.text().trim()
     if typed.is_empty() {
         p.note = "Destination cannot be empty"
         return .Stay
     }
     let to = full_path(typed, p.at.home, p.at.cwd)
-    let parent = dir_name(to)
-    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(to)
-    p.note = if there.is_some() { "Destination already exists: $to" }
-        else if !is_dir(parent) { "Parent directory does not exist: $parent" }
-        else if is_within(to, from) { "A try cannot move into itself" }
-        else { "" }
-    if p.note.is_empty() { .Graduate { from: from.clone(), to } } else { .Stay }
+    p.note = place_problem(from, to)
+    if p.note.is_empty() { .Promote { from: from.clone(), to } } else { .Stay }
 }
 
 /// Whether there is a directory, or a link to one.
